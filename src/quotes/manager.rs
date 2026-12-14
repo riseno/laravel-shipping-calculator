@@ -1,2 +1,520 @@
-//! Step 4: `Shipping`, the manager: `Shipping::quote`, `Shipping::driver` and
-//! `Shipping::confirm`, as docs/api-sketch.md has them.
+//! The manager: [`Shipping::quote`] asks the drivers `SHIPPING_DRIVER` names, [`Shipping::driver`]
+//! one of them, and [`Shipping::confirm`] checks the option a customer chose.
+
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use laravel::cache;
+use laravel::container::{Container, Inject};
+use laravel::task;
+use laravel_currency::{ExactMoney, Money, Rounding};
+
+use super::{Failure, Quotes};
+use crate::integrations::organization::current_organization;
+use crate::providers::Drivers;
+use crate::testing::FakeShipping;
+use crate::{Error, Shipment, ShippingConfig, ShippingOption};
+
+/// The driver of the merchant's own rates, which are their prices already: no cache, markup or
+/// fake.
+const OWN_RATES: &str = "rates";
+
+/// Shipping quotes, as Laravel's managers have them: [`quote`](Self::quote) asks every driver
+/// `SHIPPING_DRIVER` names at once and combines their options, [`driver`](Self::driver) asks one,
+/// and [`confirm`](Self::confirm) checks the option a customer chose before the order is placed.
+/// It works in an application that registers the `ShippingServiceProvider`.
+///
+/// ```no_run
+/// use laravel_shipping_calculator::prelude::*;
+///
+/// # async fn example() -> laravel::Result<()> {
+/// let shipment = Shipment::to(Address::new("GB").postcode("SW1A 1AA"), Money::of("42.00", "GBP")?);
+/// let quotes = Shipping::quote(&shipment).await?;
+/// let option = Shipping::confirm(&shipment, &quotes.options[0]).await?;
+/// # Ok(()) }
+/// ```
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct Shipping;
+
+impl Shipping {
+    /// The options for `shipment` from every driver `SHIPPING_DRIVER` names, asked at once,
+    /// each within `SHIPPING_TIMEOUT`, and combined into one list by price. The shipment leaves
+    /// from `ShippingConfig::origin` unless it says. A driver that fails or times out is in
+    /// `quotes.failures`, and the others still count; when none answered with an option, the
+    /// `SHIPPING_FALLBACK` driver answers and `quotes.fallback` is `true`.
+    ///
+    /// ```no_run
+    /// use laravel_shipping_calculator::prelude::*;
+    ///
+    /// # async fn example(shipment: Shipment) -> laravel::Result<()> {
+    /// let quotes = Shipping::quote(&shipment).await?;
+    /// let cheapest = quotes.cheapest();
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Invalid`] for a shipment no quote can take, before any driver is asked;
+    /// - [`Error::NoOptions`] when every driver answered and none had an option for it;
+    /// - [`Error::Unavailable`], naming the first driver that failed, when no driver answered
+    ///   with an option and the fallback failed too, had none, or isn't set;
+    /// - [`Error::Config`] in an application without the `ShippingServiceProvider`.
+    ///
+    /// # Panics
+    ///
+    /// Outside an application.
+    pub async fn quote(shipment: &Shipment) -> laravel::Result<Quotes> {
+        let asking = &Asking::new(shipment).await?;
+        let drivers = &asking.settings.drivers;
+        let Ok(answers) = task::map(drivers, drivers.len().max(1), |name| async move {
+            Ok::<_, Infallible>(asking.ask(name).await)
+        })
+        .await;
+        let (mut options, mut failures) = (Vec::new(), Vec::new());
+        for answer in answers {
+            match answer {
+                Ok(answered) => options.extend(answered),
+                Err(failure) => failures.push(failure),
+            }
+        }
+        if !options.is_empty() {
+            return Ok(Quotes::new(options, failures, false));
+        }
+        let Some(first) = failures.first() else {
+            return Err(asking.no_options().into());
+        };
+        let fallback = asking
+            .settings
+            .fallback_driver()
+            .filter(|fallback| !drivers.iter().any(|name| name == fallback));
+        // A fallback with nothing to offer leaves the failure standing: the driver that failed
+        // might ship there, so "we don't ship to this address" would be a guess.
+        if let Some(fallback) = fallback
+            && let Ok(options) = asking.ask(fallback).await
+            && !options.is_empty()
+        {
+            return Ok(Quotes::new(options, failures, true));
+        }
+        Err(Error::Unavailable {
+            provider: first.provider.clone(),
+            reason: first.reason.clone(),
+        }
+        .into())
+    }
+
+    /// The driver `name` alone, such as `shippo`, to quote or confirm with: `rates`, `shippo`,
+    /// `fake` or one `ShippingServiceProvider::extend` named. It needn't be in `SHIPPING_DRIVER`.
+    ///
+    /// ```no_run
+    /// use laravel_shipping_calculator::prelude::*;
+    ///
+    /// # async fn example(shipment: Shipment) -> laravel::Result<()> {
+    /// let quotes = Shipping::driver("shippo").quote(&shipment).await?;
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn driver(name: impl Into<String>) -> Driver {
+        Driver { name: name.into() }
+    }
+
+    /// The option `chosen` as its provider prices it now, for the order to record: the customer
+    /// chose it from a quote, and it may have come back from a browser. It asks `chosen.provider`
+    /// alone, which must be a driver `SHIPPING_DRIVER` or `SHIPPING_FALLBACK` names, and the cache
+    /// answers when it can. There's no fallback in a confirm.
+    ///
+    /// ```no_run
+    /// use laravel_shipping_calculator::prelude::*;
+    ///
+    /// # async fn example(shipment: Shipment, chosen: ShippingOption) -> laravel::Result<()> {
+    /// let option = Shipping::confirm(&shipment, &chosen).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::PriceChanged`] when the option costs another price now, with both prices;
+    /// - [`Error::OptionGone`] when the provider doesn't offer it any more, or `chosen.provider`
+    ///   isn't one of the configured drivers;
+    /// - [`Error::Unavailable`] when the provider fails;
+    /// - [`Error::Invalid`] for a shipment no quote can take;
+    /// - [`Error::Config`] in an application without the `ShippingServiceProvider`.
+    ///
+    /// # Panics
+    ///
+    /// Outside an application.
+    pub async fn confirm(
+        shipment: &Shipment,
+        chosen: &ShippingOption,
+    ) -> laravel::Result<ShippingOption> {
+        let asking = Asking::new(shipment).await?;
+        let settings = &asking.settings;
+        // The provider came back from the browser: only a configured one may price the order.
+        let configured = settings
+            .drivers
+            .iter()
+            .map(String::as_str)
+            .chain(settings.fallback_driver())
+            .any(|name| name == chosen.provider);
+        if !configured {
+            return Err(gone(chosen).into());
+        }
+        asking.confirm(&chosen.provider, chosen).await
+    }
+}
+
+/// One driver by name, from [`Shipping::driver`]. It answers alone: there's no fallback when a
+/// driver is named.
+///
+/// ```no_run
+/// use laravel_shipping_calculator::prelude::*;
+///
+/// # async fn example(shipment: Shipment) -> laravel::Result<()> {
+/// let shippo = Shipping::driver("shippo");
+/// let quotes = shippo.quote(&shipment).await?;
+/// let option = shippo.confirm(&shipment, &quotes.options[0]).await?;
+/// # Ok(()) }
+/// ```
+#[derive(Clone, Debug)]
+pub struct Driver {
+    name: String,
+}
+
+impl Driver {
+    /// The driver's options for `shipment`, sorted, as [`Shipping::quote`] makes them, within
+    /// `SHIPPING_TIMEOUT`. No fallback answers when a driver is named: its failure is the
+    /// error, `quotes.failures` is empty and `quotes.fallback` is `false`.
+    ///
+    /// ```no_run
+    /// use laravel_shipping_calculator::prelude::*;
+    ///
+    /// # async fn example(shipment: Shipment) -> laravel::Result<()> {
+    /// let quotes = Shipping::driver("shippo").quote(&shipment).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Unavailable`] when the driver fails or times out;
+    /// - [`Error::NoOptions`] when it has no option for the shipment;
+    /// - [`Error::UnknownDriver`] when no driver is registered by the name;
+    /// - [`Error::Invalid`] for a shipment no quote can take;
+    /// - [`Error::Config`] in an application without the `ShippingServiceProvider`.
+    ///
+    /// # Panics
+    ///
+    /// Outside an application.
+    pub async fn quote(&self, shipment: &Shipment) -> laravel::Result<Quotes> {
+        let asking = Asking::new(shipment).await?;
+        let options = asking.only(&self.name).await?;
+        if options.is_empty() {
+            return Err(asking.no_options().into());
+        }
+        Ok(Quotes::new(options, Vec::new(), false))
+    }
+
+    /// The option `chosen` as this driver prices it now, as [`Shipping::confirm`] checks it.
+    ///
+    /// ```no_run
+    /// use laravel_shipping_calculator::prelude::*;
+    ///
+    /// # async fn example(shipment: Shipment, chosen: ShippingOption) -> laravel::Result<()> {
+    /// let option = Shipping::driver("shippo").confirm(&shipment, &chosen).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::PriceChanged`] when the option costs another price now, with both prices;
+    /// - [`Error::OptionGone`] when the driver doesn't offer it any more;
+    /// - [`Error::Unavailable`] when the driver fails;
+    /// - [`Error::UnknownDriver`] when no driver is registered by the name;
+    /// - [`Error::Invalid`] for a shipment no quote can take;
+    /// - [`Error::Config`] in an application without the `ShippingServiceProvider`.
+    ///
+    /// # Panics
+    ///
+    /// Outside an application.
+    pub async fn confirm(
+        &self,
+        shipment: &Shipment,
+        chosen: &ShippingOption,
+    ) -> laravel::Result<ShippingOption> {
+        Asking::new(shipment)
+            .await?
+            .confirm(&self.name, chosen)
+            .await
+    }
+}
+
+/// The drivers and the fake a test turned on, a singleton, so each application has its own.
+pub(crate) struct ShippingManager {
+    app: Container,
+    drivers: Arc<Drivers>,
+    faked: Mutex<Option<FakeShipping>>,
+}
+
+impl ShippingManager {
+    pub(crate) async fn new(app: Container) -> laravel::Result<Self> {
+        let drivers = app.resolve::<Drivers>().await?;
+        Ok(Self {
+            app,
+            drivers,
+            faked: Mutex::default(),
+        })
+    }
+
+    /// The application's manager.
+    pub(crate) async fn current() -> laravel::Result<Inject<Self>> {
+        // Only the provider registers it, and the drivers it needs, so it's the provider missing.
+        laravel::resolve::<Self>().await.map_err(|_| {
+            Error::config(
+                "ShippingServiceProvider",
+                "isn't registered: add providers.add(ShippingServiceProvider::new()) to the application",
+            )
+            .into()
+        })
+    }
+
+    /// Fake the live drivers with `fake`, in place of the fake before.
+    pub(crate) fn fake(&self, fake: FakeShipping) {
+        *self.faked.lock().unwrap_or_else(PoisonError::into_inner) = Some(fake);
+    }
+
+    fn faked(&self) -> Option<FakeShipping> {
+        self.faked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// One quote or confirm: the settings, the shipment as the drivers get it, and its fingerprint.
+struct Asking {
+    manager: Inject<ShippingManager>,
+    faked: Option<FakeShipping>,
+    settings: ShippingConfig,
+    shipment: Shipment,
+    fingerprint: String,
+}
+
+impl Asking {
+    /// `shipment` ready to ask about: from the configured origin unless it says, checked, and
+    /// recorded by the fake.
+    async fn new(shipment: &Shipment) -> laravel::Result<Self> {
+        // First, as the settings are the provider's too.
+        let manager = ShippingManager::current().await?;
+        let settings = ShippingConfig::current();
+        let mut shipment = shipment.clone();
+        if shipment.origin.is_none() {
+            shipment.origin.clone_from(&settings.origin);
+        }
+        shipment.check()?;
+        let faked = manager.faked();
+        if let Some(fake) = &faked {
+            fake.record(&shipment);
+        }
+        Ok(Self {
+            fingerprint: shipment.fingerprint(current_organization()),
+            manager,
+            faked,
+            settings,
+            shipment,
+        })
+    }
+
+    /// Driver `name`'s options, identified, marked up when it's live, and free when the shipment
+    /// ships free; or why it failed, logged.
+    async fn ask(&self, name: &str) -> Result<Vec<ShippingOption>, Failure> {
+        let live = name != OWN_RATES;
+        let answer = match &self.faked {
+            Some(fake) if live => fake.answer(name, &self.shipment).await,
+            _ if live && !self.settings.cache_for.is_zero() => self.cached(name).await,
+            _ => self.rates(name).await,
+        };
+        let priced = answer.and_then(|mut options| {
+            for option in &mut options {
+                option.identify(name, &self.fingerprint);
+                if live {
+                    option.price = mark_up(&self.settings, option.price)
+                        .map_err(|error| format!("its price couldn't be marked up: {error}"))?;
+                }
+                // Free shipping zeroes every option, own rates and live ones alike.
+                if self.shipment.free_shipping {
+                    option.price.amount = 0;
+                }
+            }
+            Ok(options)
+        });
+        priced.map_err(|reason| {
+            // The reason may echo an address the customer typed: no line of theirs in the log.
+            tracing::warn!(provider = name, "{}", reason.replace(char::is_control, " "));
+            Failure {
+                provider: name.to_owned(),
+                reason,
+            }
+        })
+    }
+
+    /// Driver `name`'s answer from the cache, else from the driver, then kept for `cache_for`.
+    /// A failure isn't kept, and a cache that fails only costs the driver a call.
+    async fn cached(&self, name: &str) -> Result<Vec<ShippingOption>, String> {
+        // The fingerprint leaves out the subtotal, and a driver prices in its currency.
+        let currency = self.shipment.subtotal.currency;
+        let key = format!("shipping:quotes:{name}:{currency}:{}", self.fingerprint);
+        match cache::get::<Vec<ShippingOption>>(&key).await {
+            Ok(Some(options)) => return Ok(options),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(provider = name, "couldn't read the cached quotes: {error}");
+            }
+        }
+        let options = self.rates(name).await?;
+        if let Err(error) = cache::put(&key, &options, self.settings.cache_for).await {
+            tracing::warn!(provider = name, "couldn't cache the quotes: {error}");
+        }
+        Ok(options)
+    }
+
+    /// Driver `name`'s answer, made and asked within the timeout.
+    async fn rates(&self, name: &str) -> Result<Vec<ShippingOption>, String> {
+        let manager = &self.manager;
+        let asked = task::timeout(self.settings.timeout, async {
+            let driver = manager.drivers.make(name, manager.app.clone()).await?;
+            Ok::<_, laravel::Error>(driver.rates(&self.shipment).await?)
+        })
+        .await;
+        match asked {
+            Ok(Ok(options)) => Ok(options),
+            // A driver's own `Unavailable` gives its reason, which the manager's wraps again.
+            Ok(Err(error)) => Err(match Error::from_laravel(&error) {
+                Some(Error::Unavailable { reason, .. }) => reason.clone(),
+                _ => error.to_string(),
+            }),
+            Err(_) => Err(format!(
+                "it didn't answer within {}: raise SHIPPING_TIMEOUT if it's often this slow",
+                self.settings.timeout
+            )),
+        }
+    }
+
+    /// Driver `name`'s options, with no fallback.
+    async fn only(&self, name: &str) -> laravel::Result<Vec<ShippingOption>> {
+        if !self.manager.drivers.contains(name) {
+            return Err(Error::UnknownDriver {
+                name: name.to_owned(),
+            }
+            .into());
+        }
+        self.ask(name).await.map_err(|failure| {
+            Error::Unavailable {
+                provider: failure.provider,
+                reason: failure.reason,
+            }
+            .into()
+        })
+    }
+
+    /// The option of `chosen.id` from driver `name`, at the price `chosen` has.
+    async fn confirm(
+        &self,
+        name: &str,
+        chosen: &ShippingOption,
+    ) -> laravel::Result<ShippingOption> {
+        let fresh = self
+            .only(name)
+            .await?
+            .into_iter()
+            .find(|option| option.id == chosen.id)
+            .ok_or_else(|| gone(chosen))?;
+        if fresh.price != chosen.price {
+            return Err(Error::PriceChanged {
+                option: fresh.service,
+                was: chosen.price,
+                now: fresh.price,
+            }
+            .into());
+        }
+        Ok(fresh)
+    }
+
+    fn no_options(&self) -> Error {
+        Error::NoOptions {
+            country: self.shipment.destination.country.clone(),
+        }
+    }
+}
+
+fn gone(chosen: &ShippingOption) -> Error {
+    Error::OptionGone {
+        option: chosen.service.clone(),
+    }
+}
+
+/// `price` marked up: the percent, rounded up to the minor unit, then the amount, then rounded
+/// up to a multiple of `round_to`.
+fn mark_up(settings: &ShippingConfig, mut price: Money) -> Result<Money, laravel_currency::Error> {
+    let currency = price.currency;
+    if let Some(percent) = &settings.markup_percent {
+        price = price
+            .exact()
+            .multiply(percent)
+            .divide(100)
+            .add(price)
+            .round(Rounding::Up)?;
+    }
+    if let Some(amount) = &settings.markup_amount {
+        price = price
+            .exact()
+            .add(ExactMoney::of(amount, currency)?)
+            .round(Rounding::Up)?;
+    }
+    if let Some(step) = &settings.round_to {
+        // Boot refuses a step of 0 or under, so it's at least one minor unit.
+        let step = ExactMoney::of(step, currency)?.round(Rounding::Up)?.amount;
+        let over = price.amount.rem_euclid(step);
+        if over > 0 {
+            price = price.add(Money::of_minor(step - over, currency)?)?;
+        }
+    }
+    Ok(price)
+}
+
+#[cfg(test)]
+mod tests {
+    use laravel::config::Env;
+
+    use super::*;
+    use crate::common::gbp;
+
+    #[test]
+    fn marks_up_by_the_percent_then_the_amount_then_rounds_up_to_the_step() {
+        let settings =
+            |vars: &[(&str, &str)]| ShippingConfig::from_env(&Env::from_iter(vars.iter().copied()));
+        let marked = |vars: &[(&str, &str)], price| {
+            mark_up(&settings(vars), gbp(price)).unwrap().to_string()
+        };
+        assert_eq!(marked(&[], "4.99"), "4.99 GBP");
+        assert_eq!(
+            marked(&[("SHIPPING_MARKUP_PERCENT", "10")], "4.99"),
+            "5.49 GBP",
+            "5.489 rounds up"
+        );
+        assert_eq!(
+            marked(&[("SHIPPING_MARKUP_AMOUNT", "1.50")], "4.99"),
+            "6.49 GBP"
+        );
+        assert_eq!(marked(&[("SHIPPING_ROUND_TO", "0.50")], "4.99"), "5.00 GBP");
+        assert_eq!(marked(&[("SHIPPING_ROUND_TO", "0.50")], "5.00"), "5.00 GBP");
+        let all = [
+            ("SHIPPING_MARKUP_PERCENT", "10"),
+            ("SHIPPING_MARKUP_AMOUNT", "1"),
+            ("SHIPPING_ROUND_TO", "0.25"),
+        ];
+        assert_eq!(
+            marked(&all, "4.99"),
+            "6.50 GBP",
+            "5.49, then 6.49, then 6.50"
+        );
+    }
+}

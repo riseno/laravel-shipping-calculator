@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub use config::ShippingConfig;
+pub use manager::*;
 pub use option::ShippingOption;
 pub use shipment::{Address, Line, Parcel, Shipment};
 pub use units::{Dimensions, IntoDecimal, LengthUnit, MassUnit, Weight};
@@ -20,7 +21,7 @@ pub use units::{Dimensions, IntoDecimal, LengthUnit, MassUnit, Weight};
 /// Every option for a shipment, by price, then days (unknown last), and the providers that
 /// didn't answer. `options[0]` is the cheapest.
 ///
-/// ```ignore
+/// ```no_run
 /// use laravel_shipping_calculator::prelude::*;
 ///
 /// # async fn example(shipment: Shipment) -> laravel::Result<()> {
@@ -43,7 +44,6 @@ pub struct Quotes {
 
 impl Quotes {
     /// The options, sorted, as the manager returns them.
-    #[allow(dead_code, reason = "step 4's manager makes the quotes")]
     pub(crate) fn new(
         mut options: Vec<ShippingOption>,
         failures: Vec<Failure>,
@@ -107,7 +107,7 @@ impl Quotes {
 /// A driver that didn't answer: which, and why, in the developer's words. The reason never
 /// carries a secret.
 ///
-/// ```ignore
+/// ```no_run
 /// use laravel_shipping_calculator::prelude::*;
 ///
 /// # async fn example(shipment: Shipment) -> laravel::Result<()> {

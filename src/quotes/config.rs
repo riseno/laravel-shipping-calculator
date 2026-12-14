@@ -106,13 +106,11 @@ impl fmt::Debug for ShippingConfig {
 
 impl ShippingConfig {
     /// The settings as the app has them.
-    #[allow(dead_code, reason = "step 4's manager reads the settings")]
     pub(crate) fn current() -> Self {
         laravel::config().section::<Self>().clone()
     }
 
     /// The fallback driver's name, unless there's none.
-    #[allow(dead_code, reason = "step 4's manager falls back")]
     pub(crate) fn fallback_driver(&self) -> Option<&str> {
         self.fallback
             .as_deref()
