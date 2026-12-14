@@ -391,11 +391,12 @@ let quotes = shop.execute(|| Shipping::quote(&shipment)).await?;
   code, which serve every organization: a rate or area made with `create()` in another
   organization's zone is never offered to it. Check a zone id from a request with
   `Scoped<ShippingZone>`. Live quotes are cached by organization, so two shops never share one.
-- The three models are laravel-organization's scoped models. Inside an organization, a read or a
-  write without its scope is refused: `ShippingZone::query()`, `find` and `zone.rates()` with
-  `UnscopedQuery`, and a change to another organization's zone, area or rate with
-  `CrossTenantWrite`. Read with `ShippingZone::scoped()`, a relation with
-  `.filter(ShippingRate::tenant_scope())`, and across organizations, on purpose, with
+- The three models are laravel-organization's scoped models. A read without its scope is
+  refused, inside an organization or not: `ShippingZone::query()`, `find` and `zone.rates()` with
+  `UnscopedQuery`. Inside one, a change to another organization's zone, area or rate is refused
+  with `CrossTenantWrite`. Read with `ShippingZone::scoped()`, a relation with
+  `.filter(ShippingRate::tenant_scope())`, the zones of no organization with
+  `.filter(ShippingZone::organization_id.eq(0))`, and across organizations, on purpose, with
   `ShippingZone::without_organization_scope()` or `without_organization_scope(async { .. })`.
 
 ## What the package decided

@@ -154,11 +154,12 @@ rate.update().handling(Some(Money::of("1.50", "GBP")?)).days(Some(2)).await?;
 # Ok(()) }
 ```
 
-With the `organization` feature, inside an organization, a read or a write without its scope is
-refused: `ShippingZone::query()`, `find` and `zone.rates()` with `UnscopedQuery`, and a change to
-another organization's zone, area or rate with `CrossTenantWrite`. Read with
-`ShippingZone::scoped()`, a relation with `.filter(ShippingRate::tenant_scope())`, and across
-organizations with `without_organization_scope(async { .. })`.
+With the `organization` feature, a read without its scope is refused, inside an organization or
+not: `ShippingZone::query()`, `find` and `zone.rates()` with `UnscopedQuery`. Inside one, a change
+to another organization's zone, area or rate is refused with `CrossTenantWrite`. Read with
+`ShippingZone::scoped()`, a relation with `.filter(ShippingRate::tenant_scope())`, the zones of
+no organization with `.filter(ShippingZone::organization_id.eq(0))`, and across organizations
+with `without_organization_scope(async { .. })`.
 
 | Model | Fields |
 | --- | --- |

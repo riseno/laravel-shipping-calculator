@@ -163,6 +163,14 @@ async fn a_shop_reads_and_changes_its_own_zones_areas_and_rates_alone() {
                 ["Post"],
                 "a guest gets the zone in code"
             );
+            let outside = refused(ShippingZone::query().count().await);
+            assert!(unscoped("shipping_zones", &outside), "{outside}");
+            let own = ShippingZone::query().filter(ShippingZone::organization_id.eq(0));
+            assert_eq!(
+                own.count().await.unwrap(),
+                0,
+                "the zones of no organization"
+            );
             let left = without_organization_scope(async {
                 Ok::<_, laravel::Error>([
                     ShippingZone::query().count().await?,

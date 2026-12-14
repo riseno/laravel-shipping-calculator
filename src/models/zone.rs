@@ -17,10 +17,11 @@ use crate::ShippingRate;
 /// # Ok(()) }
 /// ```
 ///
-/// With the `organization` feature, inside an organization, laravel-organization refuses a read
-/// without its scope, as `query()`, `find` and `zone.rates()` are, with `UnscopedQuery`: read the
-/// organization's zones with `ShippingZone::scoped()`, and a zone's rates with
-/// `zone.rates().filter(ShippingRate::tenant_scope())`.
+/// With the `organization` feature, laravel-organization refuses a read without its scope, as
+/// `query()`, `find` and `zone.rates()` are, with `UnscopedQuery`, inside an organization or not:
+/// read the organization's zones with `ShippingZone::scoped()`, a zone's rates with
+/// `zone.rates().filter(ShippingRate::tenant_scope())`, and the zones of no organization with
+/// `.filter(ShippingZone::organization_id.eq(0))`.
 #[cfg_attr(
     feature = "organization",
     laravel_organization::belongs_to_organization
