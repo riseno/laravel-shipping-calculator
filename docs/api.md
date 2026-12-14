@@ -36,9 +36,9 @@ the crate's root: `RateRule`, `WeightBand`, `PriceBand`, `PendingZone`, `Pending
 
 `providers.add(ShippingServiceProvider::new())` goes in `with_providers`, then `laravel migrate`
 makes the [tables](#tables). Boot fails with `UnknownDriver`, `NotConfigured`, `Config` or
-`Invalid` for a driver nobody registered, a `shippo` driver without `SHIPPO_API_KEY`, a
-setting out of range, or a zone in code that `.create()` would refuse. Shipping without the
-provider is `Config`, naming `ShippingServiceProvider`.
+`Invalid` for a driver nobody registered, a `shippo` driver without `SHIPPO_API_KEY`, the `fake`
+driver with `APP_ENV=production`, a setting out of range, or a zone in code that `.create()`
+would refuse. Shipping without the provider is `Config`, naming `ShippingServiceProvider`.
 
 ## Settings
 
@@ -184,8 +184,12 @@ driver that fails is logged at `warn` and kept in `failures`. When none offered 
 failed, the fallback answers; when it fails too, or has nothing, the quote is `Unavailable`.
 Every driver answering with nothing is `NoOptions`.
 
-A confirm has no fallback. A `chosen.provider` that isn't in `SHIPPING_DRIVER` or
-`SHIPPING_FALLBACK` is `OptionGone`, since the option came from the browser.
+Build the shipment on the server, from the cart, as its subtotal and free shipping set the prices.
+Throttle the route that quotes: each new address is a call to Shippo.
+
+A confirm has no fallback. A `chosen.provider` that isn't in `SHIPPING_DRIVER` is `OptionGone`,
+since the option came from the browser, and so is `SHIPPING_FALLBACK`'s while a driver has
+options: the confirm asks the drivers first, as a quote would.
 
 ## Drivers
 
@@ -193,7 +197,7 @@ A confirm has no fallback. A `chosen.provider` that isn't in `SHIPPING_DRIVER` o
 | --- | --- | --- |
 | `rates` | Your zones and rates, in the database and in code | The tables |
 | `shippo` | Shippo's `POST /shipments/`, its rates in the subtotal's currency | `SHIPPO_API_KEY`; an origin, and every parcel's dimensions |
-| `fake` | `Standard`, 5.00 in 5 days, and `Express`, 15.00 in 1 day, carrier `Fake`, in the subtotal's currency | Nothing |
+| `fake` | `Standard`, 5.00 in 5 days, and `Express`, 15.00 in 1 day, carrier `Fake`, in the subtotal's currency | An `APP_ENV` other than `production` |
 | yours | `impl RateProvider`, named with `.extend(name, ..)` | What its factory reads |
 
 ```rust
@@ -211,12 +215,13 @@ impl RateProvider for Pigeon {
 
 A driver returns its options in the subtotal's currency; `Ok(vec![])` is having nothing to offer,
 and an error is the driver failing. Its reason is logged and kept in `Failure`, so it names the
-provider and never a secret. The factory runs once per quote.
+provider and never a secret. An option under 0 or in another currency fails the driver too, and a
+service offered twice is offered once, at the cheaper price. The factory runs once per quote.
 
 Shippo's failures say what to do, such as "Shippo answered 401: check SHIPPO_API_KEY": a refused
-key (401, 403), Shippo's rate limit (429), Shippo down (5xx) or unreachable, a body that isn't a
-shipment, or no rates, with the carriers' messages. The key is never in a message, a log line or
-`Debug`.
+key (401, 403), Shippo's rate limit (429), Shippo down (5xx) or unreachable, a redirect (3xx,
+which it doesn't follow), a body that isn't a shipment, or no rates, with the carriers' messages.
+The key is never in a message, a log line or `Debug`.
 
 ## Testing your app
 

@@ -86,8 +86,9 @@ database (SQLite, PostgreSQL or MySQL). Live quotes are kept in the framework's 
 share them with `CACHE_STORE=database` or `redis`.
 
 Booting fails, with an error that names what to fix, for a driver nobody registered, a `shippo`
-driver without `SHIPPO_API_KEY`, a setting out of range, or a zone in code that `.create()` would
-refuse. The settings are in the [reference](docs/api.md#settings).
+driver without `SHIPPO_API_KEY`, the `fake` driver with `APP_ENV=production`, a setting out of
+range, or a zone in code that `.create()` would refuse. The settings are in the
+[reference](docs/api.md#settings).
 
 ## Your own rates
 
@@ -190,6 +191,10 @@ match Shipping::quote(&shipment).await {
   letters, a line in another currency than the subtotal's, a quantity out of range.
 - `Shipment` and `ShippingOption` are `Serialize` and `Deserialize`, so a cart can keep them in a
   session. Weights and sizes stay in the units given, exact: `Weight::kg("1.2")?`, never floats.
+- Build the shipment on the server, from the cart: its subtotal and free shipping set the prices,
+  so never take a shipment from the request.
+- Throttle the route that quotes, such as `.middleware(Throttle::per_minute(30))`: each new
+  address is a call to Shippo, and Shippo's rate limit is your shop's.
 
 ## Confirm at checkout
 
@@ -211,8 +216,9 @@ match Shipping::confirm(&shipment, &chosen).await {
 - `PriceChanged { option, was, now }` and `OptionGone { option }` answer 409, with a message the
   customer can read: "The price of Express changed from £4.99 to £5.49. Please check and confirm."
 - There's no fallback in a confirm, so a price the customer didn't see is never charged. A
-  provider that isn't one `SHIPPING_DRIVER` or `SHIPPING_FALLBACK` names is `OptionGone`: the
-  option came from the browser, and only a configured driver may price the order.
+  provider that isn't one `SHIPPING_DRIVER` names is `OptionGone`, and so is `SHIPPING_FALLBACK`'s
+  once the drivers have options again: the option came from the browser, and only a driver the
+  quote would offer may price the order.
 - `Shipping::driver("shippo").confirm(..)` confirms through one driver by name.
 
 ## Shippo
@@ -243,6 +249,8 @@ let cheapest = quotes.cheapest();                         // such as USPS Ground
 - A refused key, a rate limit, an outage or no rates is a failure whose reason names Shippo, the
   status and what to do: "Shippo answered 401: check SHIPPO_API_KEY". The key is never in an
   error, a log line or `Debug`.
+- A redirect isn't followed, as it would take the addresses elsewhere: "Shippo answered 307:
+  check SHIPPO_ENDPOINT".
 
 ## A driver of your own
 
@@ -271,7 +279,8 @@ Application::configure().with_providers(|providers| {
 
 - A driver returns its options in the subtotal's currency, as `ShippingOption::new` makes them;
   the manager gives them ids, marks them up, applies free shipping, sorts them, caches them and
-  times the driver out.
+  times the driver out. An option under 0 or in another currency fails the driver; a service
+  offered twice is offered once, at the cheaper price.
 - An error is the driver failing: say why in words that name the provider and never a secret.
   `Ok(vec![])` is having nothing to offer.
 - The factory runs once per quote. A name of a built-in driver replaces it.
@@ -303,6 +312,7 @@ assert!(quotes.fallback);
 - `shipping.quoted()` is every shipment quoted or confirmed since the fake, as the drivers got it,
   and `assert_nothing_quoted()` checks there's none. The assertions panic listing what was.
 - `SHIPPING_DRIVER=fake` answers those two options without the fake, for local work without a key.
+  Production has no `fake` driver, unless you extend one by that name.
 
 ## Organizations
 
@@ -329,8 +339,10 @@ let quotes = shop.execute(|| Shipping::quote(&shipment)).await?;
 - Zones, areas and rates get the current organization's id when they're made, and a rate added
   with `zone.add_rate(..)` its zone's. Outside any organization it's 0, as without the feature, so
   turning it on needs no migration.
-- Your own rates look only at the current organization's zones, plus the zones in code, which
-  serve every organization. Live quotes are cached by organization, so two shops never share one.
+- Your own rates look only at the current organization's zones and rates, plus the zones in
+  code, which serve every organization: a rate or area made with `create()` in another
+  organization's zone is never offered to it. Check a zone id from a request with
+  `Scoped<ShippingZone>`. Live quotes are cached by organization, so two shops never share one.
 - `ShippingZone::scoped()`, `Scoped<ShippingZone>` and `ShippingZone::without_organization_scope()`
   are laravel-organization's.
 

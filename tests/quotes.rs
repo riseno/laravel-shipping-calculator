@@ -585,3 +585,210 @@ async fn no_error_failure_or_log_line_holds_the_shippo_key() {
     assert!(shown.contains("courier answered 503"), "{shown}");
     assert!(!shown.contains(KEY) && !logged.contains(KEY));
 }
+
+/// A driver that prices Ground in dollars, whatever the order's currency.
+struct Dollars;
+
+impl RateProvider for Dollars {
+    async fn rates(&self, _shipment: &Shipment) -> Result<Vec<ShippingOption>, Error> {
+        Ok(vec![ShippingOption::new(
+            "Ground",
+            Money::of("1.00", "USD")?,
+        )])
+    }
+}
+
+#[tokio::test]
+async fn a_driver_price_under_0_or_in_another_currency_is_its_failure() {
+    let (refund, post) = (
+        answering(&[("Letter", "3.00"), ("Ground", "-5.00")]),
+        answering(&[("Letter", "3.00")]),
+    );
+    let env = [
+        ("SHIPPING_DRIVER", "refund,dollars,post"),
+        ("SHIPPING_FALLBACK", "none"),
+    ];
+    let provider = provider(&[("refund", &refund), ("post", &post)])
+        .extend("dollars", async |_app| Ok(Dollars));
+    let cluster = cluster_with(1, &env, provider).await;
+    cluster
+        .on(0, async || {
+            let quotes = Shipping::quote(&shipment()).await.unwrap();
+            assert_eq!(priced(&quotes), [row("post", "Letter", "3.00 GBP")]);
+            assert_eq!(
+                failed(&quotes),
+                [
+                    ("refund", "it priced Ground at -5.00 GBP, under 0"),
+                    (
+                        "dollars",
+                        "it priced Ground in USD, and the order is in GBP"
+                    ),
+                ]
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_service_a_driver_offers_twice_is_offered_once_at_its_cheaper_price() {
+    let courier = answering(&[("Ground", "7.50"), ("Express", "12.00"), ("Ground", "5.00")]);
+    let env = [
+        ("SHIPPING_DRIVER", "courier"),
+        ("SHIPPING_FALLBACK", "none"),
+    ];
+    let cluster = cluster_with(1, &env, provider(&[("courier", &courier)])).await;
+    cluster
+        .on(0, async || {
+            let quotes = Shipping::quote(&shipment()).await.unwrap();
+            assert_eq!(
+                priced(&quotes),
+                [
+                    row("courier", "Ground", "5.00 GBP"),
+                    row("courier", "Express", "12.00 GBP"),
+                ]
+            );
+            let chosen = &quotes.options[0];
+            assert_eq!(
+                &Shipping::confirm(&shipment(), chosen).await.unwrap(),
+                chosen
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_markup_past_the_largest_price_is_the_drivers_failure() {
+    let (courier, post) = (
+        answering(&[("Ground", "92233720368547758.07")]),
+        answering(&[("Letter", "3.00")]),
+    );
+    let env = [
+        ("SHIPPING_DRIVER", "courier,post"),
+        ("SHIPPING_FALLBACK", "none"),
+        ("SHIPPING_MARKUP_AMOUNT", "1"),
+    ];
+    let cluster = cluster_with(1, &env, provider(&[("courier", &courier), ("post", &post)])).await;
+    cluster
+        .on(0, async || {
+            let quotes = Shipping::quote(&shipment()).await.unwrap();
+            assert_eq!(priced(&quotes), [row("post", "Letter", "4.00 GBP")]);
+            let failures = failed(&quotes);
+            assert_eq!(failures[0].0, "courier");
+            assert!(
+                failures[0].1.starts_with("its price couldn't be marked up"),
+                "{failures:?}"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn confirm_takes_the_fallbacks_option_only_while_the_drivers_have_none() {
+    let env = [("SHIPPING_DRIVER", "fake"), ("SHIPPING_FALLBACK", "rates")];
+    let cluster = cluster_with(1, &env, ShippingServiceProvider::new()).await;
+    cluster
+        .on(0, async || {
+            uk().await;
+            let shipping = Shipping::fake().await;
+            shipping.fail("fake", "fake answered 429");
+            let own = Shipping::quote(&shipment()).await.unwrap().options[0].clone();
+            assert_eq!(own.provider, "rates");
+            assert_eq!(Shipping::confirm(&shipment(), &own).await.unwrap(), own);
+
+            // The driver is back: the cheaper own rate it stood in with is gone.
+            shipping.respond("fake", [ShippingOption::new("Ground", gbp("7.50"))]);
+            let refused = Shipping::confirm(&shipment(), &own).await.unwrap_err();
+            assert_eq!(
+                error(&refused),
+                Error::OptionGone {
+                    option: "Standard".into()
+                }
+            );
+        })
+        .await;
+}
+
+#[cfg(feature = "organization")]
+fn organization(id: i64, name: &str) -> laravel_organization::Organization {
+    serde_json::from_value(serde_json::json!({
+        "id": id, "owner_id": 1, "name": name, "slug": name.to_lowercase(), "personal": false,
+        "settings": {}, "deleted_at": null, "suspended_at": null,
+        "created_at": "2026-12-13T09:00:00Z", "updated_at": "2026-12-13T09:00:00Z",
+    }))
+    .unwrap()
+}
+
+#[cfg(feature = "organization")]
+#[tokio::test]
+async fn another_organizations_option_is_gone_at_confirm() {
+    use laravel_organization::Organization;
+
+    let acme = organization(42, "Acme");
+    let env = [("SHIPPING_DRIVER", "rates"), ("SHIPPING_FALLBACK", "none")];
+    let cluster = cluster_with(1, &env, ShippingServiceProvider::new()).await;
+    cluster
+        .on(0, async || {
+            uk().await;
+            acme.make_current();
+            ShippingZone::named("UK")
+                .countries(["GB"])
+                .rate(ShippingRate::flat("Standard", gbp("1.00")))
+                .await
+                .unwrap();
+            let acmes = Shipping::quote(&shipment()).await.unwrap().options[0].clone();
+            assert_eq!(acmes.price, gbp("1.00"));
+            Organization::forget_current();
+
+            let refused = Shipping::confirm(&shipment(), &acmes).await.unwrap_err();
+            assert_eq!(
+                error(&refused),
+                Error::OptionGone {
+                    option: "Standard".into()
+                }
+            );
+        })
+        .await;
+}
+
+#[cfg(feature = "organization")]
+#[tokio::test]
+async fn a_rate_or_area_made_in_another_organizations_zone_stays_its_own() {
+    use laravel_shipping_calculator::{RateRule, ShippingZoneArea};
+
+    let (acme, rival) = (organization(42, "Acme"), organization(7, "Rival"));
+    let env = [("SHIPPING_DRIVER", "rates"), ("SHIPPING_FALLBACK", "none")];
+    let cluster = cluster_with(1, &env, ShippingServiceProvider::new()).await;
+    cluster
+        .on(0, async || {
+            let shipment = shipment();
+            let quote = async |shop: &laravel_organization::Organization| {
+                shop.make_current();
+                priced(&Shipping::quote(&shipment).await.unwrap())
+            };
+            acme.make_current();
+            let zone = ShippingZone::named("UK")
+                .countries(["GB"])
+                .rate(ShippingRate::flat("Standard", gbp("4.99")))
+                .await
+                .unwrap();
+            // The rival names Acme's zone, as a form's zone id could.
+            rival.make_current();
+            ShippingRate::create()
+                .zone_id(zone.id)
+                .name("Free")
+                .rule(RateRule::Flat { price: gbp("0.00") })
+                .await
+                .unwrap();
+            ShippingZoneArea::create()
+                .zone_id(zone.id)
+                .country("GB")
+                .region("")
+                .postcode("SW*")
+                .await
+                .unwrap();
+
+            assert_eq!(quote(&acme).await, [row("rates", "Standard", "4.99 GBP")]);
+            assert_eq!(quote(&rival).await, [row("rates", "Free", "0.00 GBP")]);
+        })
+        .await;
+}

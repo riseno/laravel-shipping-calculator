@@ -80,17 +80,21 @@ where
     })
 }
 
-/// The drivers by name, in the container: `rates`, `shippo` and `fake`, then the extended ones,
-/// which may replace them.
+/// The drivers by name, in the container: `rates`, `shippo` and, outside production, `fake`,
+/// then the extended ones, which may replace them.
 pub(crate) struct Drivers(HashMap<String, Factory>);
 
 impl Drivers {
-    pub(crate) fn new(extended: &[(String, Factory)]) -> Self {
+    /// The drivers, with no `fake` in `production` unless one is extended: it prices every order
+    /// 5.00 or 15.00.
+    pub(crate) fn new(extended: &[(String, Factory)], production: bool) -> Self {
         let mut drivers = HashMap::from([
             ("rates".to_owned(), factory(crate::rates::OwnRates::new)),
             ("shippo".to_owned(), factory(shippo::Shippo::new)),
-            ("fake".to_owned(), factory(fake::Fake::new)),
         ]);
+        if !production {
+            drivers.insert("fake".to_owned(), factory(fake::Fake::new));
+        }
         drivers.extend(extended.iter().cloned());
         Self(drivers)
     }

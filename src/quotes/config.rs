@@ -26,8 +26,9 @@ const NO_FALLBACK: &str = "none";
 /// | `SHIPPO_API_KEY` | none | Shippo's API token; required when a driver is `shippo` |
 /// | `SHIPPO_ENDPOINT` | `https://api.goshippo.com` | Shippo's origin, for a proxy or a test |
 ///
-/// Boot refuses a setting out of range, a driver nobody registered, and a zone `.create()` would
-/// refuse. Its `Debug` prints the Shippo key as `[redacted]`.
+/// Boot refuses a setting out of range, a driver nobody registered, the `fake` driver in
+/// production, and a zone `.create()` would refuse. Its `Debug` prints the Shippo key as
+/// `[redacted]`.
 ///
 /// ```no_run
 /// use laravel::foundation::Application;
@@ -48,7 +49,8 @@ const NO_FALLBACK: &str = "none";
 #[derive(Clone, Section)]
 #[non_exhaustive]
 pub struct ShippingConfig {
-    /// The drivers quotes come from, combined: `rates`, `shippo`, `fake` or your own.
+    /// The drivers quotes come from, combined: `rates`, `shippo`, `fake` outside production, or
+    /// your own.
     #[env("SHIPPING_DRIVER", separator = ",", default = vec!["rates".to_owned()])]
     pub drivers: Vec<String>,
     /// The driver that answers when every driver failed; `None`, or `none` in the variable, for
@@ -133,11 +135,25 @@ impl ShippingConfig {
             .map(String::as_str)
             .chain(self.fallback_driver());
         for name in named.clone() {
-            if !known(name) {
-                return Err(Error::UnknownDriver {
-                    name: name.to_owned(),
-                });
+            if known(name) {
+                continue;
             }
+            // Only production has no fake.
+            if name == "fake" {
+                let in_drivers = self.drivers.iter().any(|driver| driver == "fake");
+                return Err(Error::config(
+                    if in_drivers {
+                        "SHIPPING_DRIVER"
+                    } else {
+                        "SHIPPING_FALLBACK"
+                    },
+                    "names fake, which prices every order 5.00 or 15.00: production has no fake \
+                     but one the application extends",
+                ));
+            }
+            return Err(Error::UnknownDriver {
+                name: name.to_owned(),
+            });
         }
         if named.clone().any(|name| name == "shippo")
             && self

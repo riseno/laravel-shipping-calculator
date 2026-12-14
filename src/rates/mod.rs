@@ -135,8 +135,9 @@ impl OwnRates {
 impl RateProvider for OwnRates {
     async fn rates(&self, shipment: &Shipment) -> Result<Vec<ShippingOption>, Error> {
         let to = Destination::of(&shipment.destination);
+        let organization = current_organization();
         let areas = ShippingZoneArea::query()
-            .filter(ShippingZoneArea::organization_id.eq(current_organization()))
+            .filter(ShippingZoneArea::organization_id.eq(organization))
             .get()
             .await
             .map_err(unreadable)?;
@@ -166,8 +167,11 @@ impl RateProvider for OwnRates {
             .filter(|&(best, _)| configured.is_none_or(|(theirs, _)| best >= theirs));
 
         let offers = if let Some((_, zone_id)) = stored {
+            // The organization too: a rate or area made with `create()` naming another
+            // organization's zone is its maker's.
             let rates = ShippingRate::query()
                 .filter(ShippingRate::zone_id.eq(zone_id))
+                .filter(ShippingRate::organization_id.eq(organization))
                 .oldest(ShippingRate::id)
                 .get()
                 .await

@@ -13,8 +13,8 @@ laravel::db::migrations!(pub(crate) fn migrations = "database/migrations");
 
 /// Registers shipping: the `shipping_*` migrations and the drivers, and renders the package's
 /// refusals as JSON for a request that expects it. Booting fails, with an error that names what
-/// to fix, for a driver nobody registered, a missing `SHIPPO_API_KEY`, settings out of range, or
-/// a config zone `create` would refuse.
+/// to fix, for a driver nobody registered, a missing `SHIPPO_API_KEY`, the `fake` driver in
+/// production, settings out of range, or a config zone `create` would refuse.
 ///
 /// ```no_run
 /// use laravel::Application;
@@ -31,7 +31,7 @@ pub struct ShippingServiceProvider {
 }
 
 impl ShippingServiceProvider {
-    /// The provider, with the drivers `rates`, `shippo` and `fake`.
+    /// The provider, with the drivers `rates`, `shippo` and, outside production, `fake`.
     ///
     /// ```
     /// let provider = laravel_shipping_calculator::ShippingServiceProvider::new();
@@ -102,7 +102,8 @@ impl ServiceProvider for ShippingServiceProvider {
                 .expects_json()
                 .then(|| (status, Json(refusal.body())).into_response())
         });
-        app.instance(Drivers::new(&self.drivers));
+        let production = app.config().app.env.is_production();
+        app.instance(Drivers::new(&self.drivers, production));
         app.singleton(ShippingManager::new);
     }
 

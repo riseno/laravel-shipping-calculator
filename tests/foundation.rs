@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{cluster, error, gbp};
+use common::{cluster, cluster_with, error, gbp};
 use laravel::testing::prelude::*;
 use laravel_shipping_calculator::prelude::*;
 use laravel_shipping_calculator::{RateRule, ShippingZoneArea, WeightBand};
@@ -113,4 +113,51 @@ async fn boot_refuses_a_driver_it_doesnt_know_or_one_without_its_key() {
         .await
         .unwrap_err();
     assert!(refused.is_config());
+}
+
+#[tokio::test]
+async fn production_has_no_fake_unless_its_the_apps() {
+    let refusal = |setting: &str| Error::Config {
+        setting: setting.to_owned(),
+        message: "names fake, which prices every order 5.00 or 15.00: production has no fake but \
+                  one the application extends"
+            .to_owned(),
+    };
+    let faked = [("APP_ENV", "production"), ("SHIPPING_DRIVER", "fake")];
+    let refused = boot(&faked, ShippingServiceProvider::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error(&refused), refusal("SHIPPING_DRIVER"));
+    let fallback = [("APP_ENV", "production"), ("SHIPPING_FALLBACK", "fake")];
+    let refused = boot(&fallback, ShippingServiceProvider::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error(&refused), refusal("SHIPPING_FALLBACK"));
+    let production = cluster_with(
+        1,
+        &[("APP_ENV", "production")],
+        ShippingServiceProvider::new(),
+    );
+    production
+        .await
+        .on(0, async || {
+            let shipment = Shipment::to(Address::new("GB"), gbp("42.00"));
+            let refused = Shipping::driver("fake").quote(&shipment).await.unwrap_err();
+            assert_eq!(
+                error(&refused),
+                Error::UnknownDriver {
+                    name: "fake".to_owned()
+                }
+            );
+        })
+        .await;
+
+    let extended = ShippingServiceProvider::new().extend("fake", async |_app| Ok(Pigeon));
+    boot(&faked, extended).await.unwrap();
+    boot(
+        &[("SHIPPING_DRIVER", "fake")],
+        ShippingServiceProvider::new(),
+    )
+    .await
+    .unwrap();
 }

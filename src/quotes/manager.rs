@@ -68,17 +68,7 @@ impl Shipping {
     pub async fn quote(shipment: &Shipment) -> laravel::Result<Quotes> {
         let asking = &Asking::new(shipment).await?;
         let drivers = &asking.settings.drivers;
-        let Ok(answers) = task::map(drivers, drivers.len().max(1), |name| async move {
-            Ok::<_, Infallible>(asking.ask(name).await)
-        })
-        .await;
-        let (mut options, mut failures) = (Vec::new(), Vec::new());
-        for answer in answers {
-            match answer {
-                Ok(answered) => options.extend(answered),
-                Err(failure) => failures.push(failure),
-            }
-        }
+        let (options, failures) = asking.drivers().await;
         if !options.is_empty() {
             return Ok(Quotes::new(options, failures, false));
         }
@@ -105,7 +95,8 @@ impl Shipping {
     }
 
     /// The driver `name` alone, such as `shippo`, to quote or confirm with: `rates`, `shippo`,
-    /// `fake` or one `ShippingServiceProvider::extend` named. It needn't be in `SHIPPING_DRIVER`.
+    /// `fake` outside production, or one `ShippingServiceProvider::extend` named. It needn't be in
+    /// `SHIPPING_DRIVER`.
     ///
     /// ```no_run
     /// use laravel_shipping_calculator::prelude::*;
@@ -121,8 +112,9 @@ impl Shipping {
 
     /// The option `chosen` as its provider prices it now, for the order to record: the customer
     /// chose it from a quote, and it may have come back from a browser. It asks `chosen.provider`
-    /// alone, which must be a driver `SHIPPING_DRIVER` or `SHIPPING_FALLBACK` names, and the cache
-    /// answers when it can. There's no fallback in a confirm.
+    /// alone, which must be a driver `SHIPPING_DRIVER` names, or `SHIPPING_FALLBACK`'s while those
+    /// drivers have no option and one fails, as a quote would offer it. The cache answers when it
+    /// can. There's no fallback in a confirm.
     ///
     /// ```no_run
     /// use laravel_shipping_calculator::prelude::*;
@@ -135,8 +127,8 @@ impl Shipping {
     /// # Errors
     ///
     /// - [`Error::PriceChanged`] when the option costs another price now, with both prices;
-    /// - [`Error::OptionGone`] when the provider doesn't offer it any more, or `chosen.provider`
-    ///   isn't one of the configured drivers;
+    /// - [`Error::OptionGone`] when the provider doesn't offer it any more, `chosen.provider`
+    ///   isn't one of the configured drivers, or it's the fallback and the drivers answer again;
     /// - [`Error::Unavailable`] when the provider fails;
     /// - [`Error::Invalid`] for a shipment no quote can take;
     /// - [`Error::Config`] in an application without the `ShippingServiceProvider`.
@@ -150,15 +142,16 @@ impl Shipping {
     ) -> laravel::Result<ShippingOption> {
         let asking = Asking::new(shipment).await?;
         let settings = &asking.settings;
-        // The provider came back from the browser: only a configured one may price the order.
-        let configured = settings
-            .drivers
-            .iter()
-            .map(String::as_str)
-            .chain(settings.fallback_driver())
-            .any(|name| name == chosen.provider);
-        if !configured {
-            return Err(gone(chosen).into());
+        // The provider came back from the browser: only a configured one may price the order,
+        // and the fallback only while a quote would offer it, the drivers having none.
+        if !settings.drivers.contains(&chosen.provider) {
+            let standing_in = settings.fallback_driver() == Some(chosen.provider.as_str()) && {
+                let (options, failures) = asking.drivers().await;
+                options.is_empty() && !failures.is_empty()
+            };
+            if !standing_in {
+                return Err(gone(chosen).into());
+            }
         }
         asking.confirm(&chosen.provider, chosen).await
     }
@@ -324,6 +317,23 @@ impl Asking {
         })
     }
 
+    /// The options of `SHIPPING_DRIVER`'s drivers, asked together, and the failures.
+    async fn drivers(&self) -> (Vec<ShippingOption>, Vec<Failure>) {
+        let drivers = &self.settings.drivers;
+        let Ok(answers) = task::map(drivers, drivers.len().max(1), |name| async move {
+            Ok::<_, Infallible>(self.ask(name).await)
+        })
+        .await;
+        let (mut options, mut failures) = (Vec::new(), Vec::new());
+        for answer in answers {
+            match answer {
+                Ok(answered) => options.extend(answered),
+                Err(failure) => failures.push(failure),
+            }
+        }
+        (options, failures)
+    }
+
     /// Driver `name`'s options, identified, marked up when it's live, and free when the shipment
     /// ships free; or why it failed, logged.
     async fn ask(&self, name: &str) -> Result<Vec<ShippingOption>, Failure> {
@@ -333,9 +343,21 @@ impl Asking {
             _ if live && !self.settings.cache_for.is_zero() => self.cached(name).await,
             _ => self.rates(name).await,
         };
+        let currency = self.shipment.subtotal.currency;
         let priced = answer.and_then(|mut options| {
             for option in &mut options {
                 option.identify(name, &self.fingerprint);
+                // The order adds the price as it is: never under 0, nor in another currency.
+                let (service, price) = (&option.service, option.price);
+                if price.amount < 0 {
+                    return Err(format!("it priced {service} at {price}, under 0"));
+                }
+                if price.currency != currency {
+                    return Err(format!(
+                        "it priced {service} in {}, and the order is in {currency}",
+                        price.currency
+                    ));
+                }
                 if live {
                     option.price = mark_up(&self.settings, option.price)
                         .map_err(|error| format!("its price couldn't be marked up: {error}"))?;
@@ -345,6 +367,10 @@ impl Asking {
                     option.price.amount = 0;
                 }
             }
+            // A driver may offer a service twice, such as Shippo with two accounts at a carrier:
+            // the cheaper stays, so a confirm finds the price the quote showed.
+            options.sort_by(|a, b| a.id.cmp(&b.id).then(a.price.amount.cmp(&b.price.amount)));
+            options.dedup_by(|later, kept| later.id == kept.id);
             Ok(options)
         });
         priced.map_err(|reason| {
@@ -518,9 +544,37 @@ fn mark_up(settings: &ShippingConfig, mut price: Money) -> Result<Money, laravel
 #[cfg(test)]
 mod tests {
     use laravel::config::Env;
+    use laravel::testing::prelude::*;
 
     use super::*;
-    use crate::common::gbp;
+    use crate::common::{cluster_with, error, gbp};
+    use crate::{Address, ShippingServiceProvider};
+
+    #[tokio::test]
+    async fn a_quote_waiting_on_another_servers_lock_gives_up_at_the_timeout() {
+        let env = [("SHIPPING_DRIVER", "fake"), ("SHIPPING_TIMEOUT", "1")];
+        let cluster = cluster_with(1, &env, ShippingServiceProvider::new()).await;
+        cluster
+            .on(0, async || {
+                let shipment = Shipment::to(Address::new("GB"), gbp("42.00"));
+                // Another server is asking the driver, and never answers.
+                let key = format!("shipping:quotes:fake:GBP:{}:lock", shipment.fingerprint(0));
+                let held = cache::lock(&key, 1.minutes()).unwrap();
+                assert!(held.acquire().await.unwrap());
+
+                let refused = Shipping::driver("fake").quote(&shipment).await.unwrap_err();
+                assert_eq!(
+                    error(&refused),
+                    Error::Unavailable {
+                        provider: "fake".into(),
+                        reason: too_slow(ShippingConfig::current().timeout),
+                    }
+                );
+                held.release().await.unwrap();
+                assert!(Shipping::driver("fake").quote(&shipment).await.is_ok());
+            })
+            .await;
+    }
 
     #[test]
     fn marks_up_by_the_percent_then_the_amount_then_rounds_up_to_the_step() {

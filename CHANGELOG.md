@@ -9,8 +9,11 @@
   `SHIPPING_TIMEOUT`, and combines their options into one list by price, with ids that are the
   same on every server. Your own rates answer when every driver fails.
 - `Shipping::confirm(&shipment, &chosen)` checks the option at checkout: `PriceChanged` or
-  `OptionGone`, answering 409.
-- The `shippo` driver, from `SHIPPO_API_KEY`, and the `fake` driver.
+  `OptionGone`, answering 409. The fallback's option is confirmed only while the drivers have none.
+- The `shippo` driver, from `SHIPPO_API_KEY`, which follows no redirect, and the `fake` driver,
+  outside production.
+- A driver's option under 0 or in another currency fails the driver; a service offered twice is
+  offered once, at the cheaper price.
 - Drivers of your own: `impl RateProvider`, named with `ShippingServiceProvider::new().extend(..)`.
 - Markup by percent and amount, rounding up to a multiple, and free shipping for live quotes.
 - Live quotes are cached for `SHIPPING_CACHE_MINUTES`, and one server at a time asks a driver.

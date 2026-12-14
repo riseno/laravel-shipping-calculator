@@ -2,6 +2,7 @@
 
 use laravel::container::Container;
 use laravel::http::client;
+use laravel::http::client::reqwest::redirect::Policy;
 use laravel_currency::{Currency, Money};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -37,7 +38,11 @@ impl Shippo {
 impl RateProvider for Shippo {
     async fn rates(&self, shipment: &Shipment) -> Result<Vec<ShippingOption>, Error> {
         let body = body(shipment)?;
+        // A 307 would send the addresses on to wherever it points.
+        // ponytail: a transport per request, so a connection per uncached quote; a pooled
+        // client in the container if Shippo's handshakes ever show.
         let response = client::post(format!("{}/shipments/", self.endpoint))
+            .configure_transport(|transport| transport.redirect(Policy::none()))
             .header("Authorization", format!("ShippoToken {}", self.key))
             .accept_json()
             .json(body)
@@ -52,6 +57,7 @@ impl RateProvider for Shippo {
         if !response.successful() {
             // Not the body: Shippo's errors echo the addresses.
             let next = match status {
+                300..=399 => "check SHIPPO_ENDPOINT",
                 401 | 403 => "check SHIPPO_API_KEY",
                 429 => "that's Shippo's rate limit: try again shortly",
                 500.. => "Shippo is down: try again shortly",
@@ -219,6 +225,11 @@ impl Rate {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+
     use laravel::Application;
     use laravel::container::resolve;
     use laravel::http::client::{self, FakeHandler, Request};
@@ -455,6 +466,68 @@ mod tests {
             );
             assert!(sent.is_empty(), "sent {sent:?}");
         }
+    }
+
+    /// Answers one request on `listener` with `response`, and sends on the request's head.
+    fn serve(listener: TcpListener, response: String) -> mpsc::Receiver<String> {
+        let (heard, head) = mpsc::channel();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut request = BufReader::new(&stream);
+            let (mut lines, mut length) = (String::new(), 0);
+            loop {
+                let mut line = String::new();
+                request.read_line(&mut line).unwrap();
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+                lines += &line;
+            }
+            request.read_exact(&mut vec![0; length]).unwrap();
+            heard.send(lines).unwrap();
+            (&stream).write_all(response.as_bytes()).unwrap();
+        });
+        head
+    }
+
+    #[tokio::test]
+    async fn doesnt_follow_a_redirect_with_the_addresses() {
+        let elsewhere = TcpListener::bind("127.0.0.1:0").unwrap();
+        let location = format!("http://{}/", elsewhere.local_addr().unwrap());
+        let rates = fixture().to_string();
+        let followed = serve(
+            elsewhere,
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rates}",
+                rates.len()
+            ),
+        );
+        let shippo = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", shippo.local_addr().unwrap());
+        let asked = serve(
+            shippo,
+            format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        let answer = app(KEY, &endpoint)
+            .scope(async || {
+                let driver = resolve::<Shippo>().await.unwrap();
+                driver.rates(&shipment(money("50.00", "USD"))).await
+            })
+            .await;
+        assert!(asked.try_recv().unwrap().starts_with("POST /shipments/"));
+        assert!(followed.try_recv().is_err(), "it sent the shipment on");
+        assert_eq!(
+            answer.unwrap_err(),
+            Error::Unavailable {
+                provider: "shippo".to_owned(),
+                reason: "Shippo answered 307: check SHIPPO_ENDPOINT".to_owned(),
+            }
+        );
     }
 
     #[tokio::test]
