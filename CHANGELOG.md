@@ -22,6 +22,7 @@
 - Errors that answer 422, 409, 503 or 500, with a customer's message and a code for JSON clients,
   and a developer's message that says what to do: the zone and currencies of a zone with no rate
   in the basket's, `GB` for `UK`, the driver a name is a typo of.
-- `Address` and `ShippingOption` can be fields of a `#[laravel::input]` struct.
+- `Address` and `ShippingOption` can be fields of a `#[laravel::input]` struct, and a quote
+  upper-cases a deserialized address's country, as `Address::new` does.
 - The `organization` feature: zones and rates per laravel-organization organization, as its
   scoped models, so a read or a write outside the organization's scope is refused.

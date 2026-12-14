@@ -229,7 +229,8 @@ impl Shipment {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Validate)]
 #[non_exhaustive]
 pub struct Address {
-    /// ISO 3166-1's two letters, upper case, such as `GB`.
+    /// ISO 3166-1's two letters, upper case, such as `GB`. A quote and a confirm trim and
+    /// upper-case it, as `Address::new` does, so a deserialized `gb` is `GB` too.
     pub country: String,
     /// Who it's for.
     pub name: Option<String>,

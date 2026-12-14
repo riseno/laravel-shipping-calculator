@@ -559,12 +559,15 @@ async fn a_request_takes_the_address_and_the_chosen_option_as_its_input() {
         .await;
     let chosen = &quotes.unwrap().options[0];
 
-    cluster.apps[0]
-        .post("/checkout")
-        .json(json!({ "to": to, "chosen": chosen }))
-        .await
-        .assert_ok()
-        .assert_json(chosen);
+    let typed = json!({ "country": "gb", "postcode": "EH1 1AA" });
+    for to in [json!(to), typed] {
+        cluster.apps[0]
+            .post("/checkout")
+            .json(json!({ "to": to, "chosen": chosen }))
+            .await
+            .assert_ok()
+            .assert_json(chosen);
+    }
 }
 
 #[tokio::test]
