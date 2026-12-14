@@ -8,7 +8,7 @@ a carrier is down.
 ## At a glance
 
 ```toml
-laravel-shipping-calculator = { git = "https://github.com/riseno/laravel-shipping-calculator" }   # features: organization
+laravel-shipping-calculator = "0.1"   # features: organization
 ```
 
 ```rust,no_run
@@ -58,11 +58,11 @@ Every type, method, error, setting and table is in the [reference](docs/api.md).
 
 ```toml
 [dependencies]
-laravel-shipping-calculator = { git = "https://github.com/riseno/laravel-shipping-calculator" }
-# laravel-shipping-calculator = { git = "https://github.com/riseno/laravel-shipping-calculator", features = ["organization"] }
+laravel-shipping-calculator = "0.1"
+# laravel-shipping-calculator = { version = "0.1", features = ["organization"] }
 ```
 
-The package isn't on crates.io, so it comes from git. `Money` and `Currency` come with the prelude;
+`Money` and `Currency` come with the prelude;
 an app that names laravel-currency itself gives it the version this package uses, `"0.1"`, so
 there's one `Money`.
 

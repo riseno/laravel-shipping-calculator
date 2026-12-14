@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.1.0
+
+2026-12-14
+
+Shipping costs for Laravel Rust: your own rates by zone, weight or price, and live carrier quotes
+from Shippo or a provider of your own, combined into one list with ids that are the same on every
+server, cached, checked again at checkout, and falling back to your own rates when a carrier is
+down.
 
 - Your own rates: `ShippingZone::named(..)` with countries, regions, postcode patterns (a whole
   postcode, a UK outward code such as `E1`, or a prefix such as `E1*`) or everywhere, and
