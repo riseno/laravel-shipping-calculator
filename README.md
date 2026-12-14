@@ -86,8 +86,8 @@ database (SQLite, PostgreSQL or MySQL). Live quotes are kept in the framework's 
 share them with `CACHE_STORE=database` or `redis`.
 
 Booting fails, with an error that names what to fix, for a driver nobody registered, a `shippo`
-driver without `SHIPPO_API_KEY`, the `fake` driver with `APP_ENV=production`, a setting out of
-range, or a zone in code that `.create()` would refuse. The settings are in the
+driver without `SHIPPO_API_KEY`, the `fake` driver in production, a setting out of range, or a
+zone in code that `.create()` would refuse. The settings are in the
 [reference](docs/api.md#settings).
 
 ## Your own rates
@@ -312,7 +312,8 @@ assert!(quotes.fallback);
 - `shipping.quoted()` is every shipment quoted or confirmed since the fake, as the drivers got it,
   and `assert_nothing_quoted()` checks there's none. The assertions panic listing what was.
 - `SHIPPING_DRIVER=fake` answers those two options without the fake, for local work without a key.
-  Production has no `fake` driver, unless you extend one by that name.
+  Production, `APP_ENV=production` or no `APP_ENV`, has no `fake` driver, unless you extend one
+  by that name.
 
 ## Organizations
 

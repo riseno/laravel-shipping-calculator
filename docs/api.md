@@ -37,8 +37,8 @@ the crate's root: `RateRule`, `WeightBand`, `PriceBand`, `PendingZone`, `Pending
 `providers.add(ShippingServiceProvider::new())` goes in `with_providers`, then `laravel migrate`
 makes the [tables](#tables). Boot fails with `UnknownDriver`, `NotConfigured`, `Config` or
 `Invalid` for a driver nobody registered, a `shippo` driver without `SHIPPO_API_KEY`, the `fake`
-driver with `APP_ENV=production`, a setting out of range, or a zone in code that `.create()`
-would refuse. Shipping without the provider is `Config`, naming `ShippingServiceProvider`.
+driver in production (`APP_ENV=production`, or no `APP_ENV`), a setting out of range, or a zone
+in code that `.create()` would refuse. Shipping without the provider is `Config`, naming `ShippingServiceProvider`.
 
 ## Settings
 
@@ -197,7 +197,7 @@ options: the confirm asks the drivers first, as a quote would.
 | --- | --- | --- |
 | `rates` | Your zones and rates, in the database and in code | The tables |
 | `shippo` | Shippo's `POST /shipments/`, its rates in the subtotal's currency | `SHIPPO_API_KEY`; an origin, and every parcel's dimensions |
-| `fake` | `Standard`, 5.00 in 5 days, and `Express`, 15.00 in 1 day, carrier `Fake`, in the subtotal's currency | An `APP_ENV` other than `production` |
+| `fake` | `Standard`, 5.00 in 5 days, and `Express`, 15.00 in 1 day, carrier `Fake`, in the subtotal's currency | An `APP_ENV` other than `production`, which is the default |
 | yours | `impl RateProvider`, named with `.extend(name, ..)` | What its factory reads |
 
 ```rust
