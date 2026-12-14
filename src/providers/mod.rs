@@ -47,7 +47,6 @@ pub trait RateProvider: Send + Sync + 'static {
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// A [`RateProvider`] behind a pointer, as the manager holds every driver.
-#[allow(dead_code, reason = "step 4's manager asks the drivers")]
 pub(crate) trait Provider: Send + Sync {
     fn rates<'a>(
         &'a self,
@@ -102,7 +101,6 @@ impl Drivers {
     }
 
     /// The driver `name`, made from `app`.
-    #[allow(dead_code, reason = "step 4's manager makes the drivers")]
     pub(crate) async fn make(
         &self,
         name: &str,

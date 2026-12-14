@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 /// fields, and the developer's message is logged at `debug`. [`ShippingError`] checks which it
 /// is, and [`Error::from_laravel`] gets it back to match on its fields:
 ///
-/// ```ignore
+/// ```no_run
 /// use laravel_shipping_calculator::prelude::*;
 ///
 /// # async fn example(shipment: Shipment) -> laravel::Result<()> {
@@ -205,7 +205,7 @@ macro_rules! checks {
         /// `error.is_price_changed()`. It's in the prelude. [`Error::from_laravel`] gets the
         /// error back, to match on its fields.
         ///
-        /// ```ignore
+        /// ```no_run
         /// use laravel_shipping_calculator::prelude::*;
         ///
         /// # async fn example(shipment: Shipment, chosen: ShippingOption) -> laravel::Result<()> {

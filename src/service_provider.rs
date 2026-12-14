@@ -6,6 +6,7 @@ use laravel::foundation::ServiceProvider;
 use laravel::http::{IntoResponse, Json};
 
 use crate::providers::{Drivers, Factory, factory};
+use crate::quotes::ShippingManager;
 use crate::{Error, RateProvider, ShippingConfig};
 
 laravel::db::migrations!(pub(crate) fn migrations = "database/migrations");
@@ -102,6 +103,7 @@ impl ServiceProvider for ShippingServiceProvider {
                 .then(|| (status, Json(refusal.body())).into_response())
         });
         app.instance(Drivers::new(&self.drivers));
+        app.singleton(ShippingManager::new);
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {

@@ -105,7 +105,6 @@ impl ShippingOption {
     /// Sets `provider`, and an `id` from the shipment's `fingerprint`, the provider, the carrier
     /// and the code (else the service): not the price, so a confirm tells a new price from a
     /// gone option.
-    #[allow(dead_code, reason = "step 4's manager identifies each option")]
     pub(crate) fn identify(&mut self, provider: &str, fingerprint: &str) {
         provider.clone_into(&mut self.provider);
         let service = self.code.as_deref().unwrap_or(&self.service);

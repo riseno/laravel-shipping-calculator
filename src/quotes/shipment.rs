@@ -158,10 +158,6 @@ impl Shipment {
     /// [`Error::Invalid`] for a shipment no quote can take: a country that isn't two letters, a
     /// subtotal under 0, or a line in another currency than the subtotal's or with a quantity
     /// out of range.
-    #[allow(
-        dead_code,
-        reason = "step 4's manager checks a shipment before quoting it"
-    )]
     pub(crate) fn check(&self) -> Result<(), Error> {
         for address in std::iter::once(&self.destination).chain(&self.origin) {
             let country = &address.country;
@@ -208,7 +204,6 @@ impl Shipment {
 
     /// A SHA-256 of what's shipped, where from and to, and for which organization: not the
     /// subtotal or free shipping, so a coupon at checkout keeps the options' ids and the cache.
-    #[allow(dead_code, reason = "step 4's manager keys ids and the cache by it")]
     pub(crate) fn fingerprint(&self, organization: i64) -> String {
         let shipped = json!({
             "organization": organization,

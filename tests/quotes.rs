@@ -1,0 +1,641 @@
+//! The manager: drivers combined, failures, the fallback, the timeout, markup, the cache, confirm
+//! and the fake. `rates` is replaced by a driver of the test's, as its own tests are step 2's.
+
+mod common;
+
+use std::fmt::{self, Write as _};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use common::{cluster_with, error, gbp};
+use laravel::testing::prelude::*;
+use laravel_shipping_calculator::prelude::*;
+
+/// A driver that answers its services at its prices, in the subtotal's currency, or fails, and
+/// counts the times it's asked.
+#[derive(Clone)]
+struct Canned {
+    answer: Result<Vec<(&'static str, &'static str)>, Error>,
+    asked: Arc<AtomicUsize>,
+}
+
+impl Canned {
+    fn asked(&self) -> usize {
+        self.asked.load(Ordering::Relaxed)
+    }
+}
+
+impl RateProvider for Canned {
+    async fn rates(&self, shipment: &Shipment) -> Result<Vec<ShippingOption>, Error> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        let currency = shipment.subtotal.currency;
+        self.answer
+            .clone()?
+            .into_iter()
+            .map(|(service, price)| Ok(ShippingOption::new(service, Money::of(price, currency)?)))
+            .collect()
+    }
+}
+
+fn answering(options: &[(&'static str, &'static str)]) -> Canned {
+    Canned {
+        answer: Ok(options.to_vec()),
+        asked: Arc::default(),
+    }
+}
+
+/// A driver that fails as a provider that's down does.
+fn failing(provider: &str) -> Canned {
+    Canned {
+        answer: Err(Error::Unavailable {
+            provider: provider.to_owned(),
+            reason: format!("{provider} answered 503"),
+        }),
+        asked: Arc::default(),
+    }
+}
+
+/// A driver that answers after 3 seconds.
+struct Slow;
+
+impl RateProvider for Slow {
+    async fn rates(&self, _shipment: &Shipment) -> Result<Vec<ShippingOption>, Error> {
+        laravel::task::sleep(3.seconds()).await;
+        Ok(vec![ShippingOption::new("Slow boat", gbp("1.00"))])
+    }
+}
+
+/// The package's provider with `drivers` by name.
+fn provider(drivers: &[(&str, &Canned)]) -> ShippingServiceProvider {
+    drivers.iter().fold(
+        ShippingServiceProvider::new(),
+        |provider, (name, driver)| {
+            let driver = (*driver).clone();
+            provider.extend(*name, move |_app| {
+                let driver = driver.clone();
+                async move { Ok(driver) }
+            })
+        },
+    )
+}
+
+fn shipment() -> Shipment {
+    Shipment::to(Address::new("GB").postcode("SW1A 1AA"), gbp("42.00"))
+}
+
+/// The options' providers, services and prices.
+fn priced(quotes: &Quotes) -> Vec<(String, String, String)> {
+    quotes
+        .options
+        .iter()
+        .map(|option| {
+            let price = option.price.to_string();
+            (option.provider.clone(), option.service.clone(), price)
+        })
+        .collect()
+}
+
+fn row(provider: &str, service: &str, price: &str) -> (String, String, String) {
+    (provider.into(), service.into(), price.into())
+}
+
+/// The failures' providers and reasons.
+fn failed(quotes: &Quotes) -> Vec<(&str, &str)> {
+    quotes
+        .failures
+        .iter()
+        .map(|failure| (failure.provider.as_str(), failure.reason.as_str()))
+        .collect()
+}
+
+#[tokio::test]
+async fn combines_every_drivers_options_by_price() {
+    let courier = answering(&[("Express", "12.00"), ("Ground", "7.50")]);
+    let post = answering(&[("Letter", "3.00")]);
+    let env = [
+        ("SHIPPING_DRIVER", "courier,post"),
+        ("SHIPPING_FALLBACK", "none"),
+    ];
+    let cluster = cluster_with(1, &env, provider(&[("courier", &courier), ("post", &post)])).await;
+    cluster
+        .on(0, async || {
+            let quotes = Shipping::quote(&shipment()).await.unwrap();
+            assert_eq!(
+                priced(&quotes),
+                [
+                    row("post", "Letter", "3.00 GBP"),
+                    row("courier", "Ground", "7.50 GBP"),
+                    row("courier", "Express", "12.00 GBP"),
+                ]
+            );
+            assert!(quotes.failures.is_empty() && !quotes.fallback);
+            assert!(quotes.options.iter().all(|option| option.id.len() == 32));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_driver_that_fails_leaves_the_others_options_and_its_failure() {
+    let courier = failing("courier");
+    let post = answering(&[("Letter", "3.00")]);
+    let courier_config = Canned {
+        answer: Err(Error::Config {
+            setting: "COURIER_URL".into(),
+            message: "isn't a URL: give https://..".into(),
+        }),
+        asked: Arc::default(),
+    };
+    let env = [
+        ("SHIPPING_DRIVER", "courier,broken,post"),
+        ("SHIPPING_FALLBACK", "none"),
+    ];
+    let drivers = [
+        ("courier", &courier),
+        ("broken", &courier_config),
+        ("post", &post),
+    ];
+    let cluster = cluster_with(1, &env, provider(&drivers)).await;
+    cluster
+        .on(0, async || {
+            let quotes = Shipping::quote(&shipment()).await.unwrap();
+            assert_eq!(priced(&quotes), [row("post", "Letter", "3.00 GBP")]);
+            // A driver's own `Unavailable` gives its reason alone, any other error its message.
+            assert_eq!(
+                failed(&quotes),
+                [
+                    ("courier", "courier answered 503"),
+                    ("broken", "COURIER_URL isn't a URL: give https://.."),
+                ]
+            );
+            assert!(!quotes.fallback);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn the_fallback_answers_when_every_driver_fails() {
+    let courier = failing("courier");
+    let rates = answering(&[("Standard", "4.99")]);
+    let env = [
+        ("SHIPPING_DRIVER", "courier"),
+        ("SHIPPING_FALLBACK", "rates"),
+    ];
+    let cluster = cluster_with(
+        1,
+        &env,
+        provider(&[("courier", &courier), ("rates", &rates)]),
+    )
+    .await;
+    cluster
+        .on(0, async || {
+            let quotes = Shipping::quote(&shipment()).await.unwrap();
+            assert_eq!(priced(&quotes), [row("rates", "Standard", "4.99 GBP")]);
+            assert_eq!(failed(&quotes), [("courier", "courier answered 503")]);
+            assert!(quotes.fallback);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn unavailable_names_the_first_driver_when_the_fallback_cant_answer() {
+    let (courier, post) = (failing("courier"), failing("post"));
+    let unavailable = Error::Unavailable {
+        provider: "courier".into(),
+        reason: "courier answered 503".into(),
+    };
+    for (fallback, rates) in [
+        ("rates", failing("rates")),
+        ("rates", answering(&[])),
+        ("none", answering(&[("Standard", "4.99")])),
+    ] {
+        let env = [
+            ("SHIPPING_DRIVER", "courier,post"),
+            ("SHIPPING_FALLBACK", fallback),
+        ];
+        let drivers = [("courier", &courier), ("post", &post), ("rates", &rates)];
+        let cluster = cluster_with(1, &env, provider(&drivers)).await;
+        cluster
+            .on(0, async || {
+                let refused = Shipping::quote(&shipment()).await.unwrap_err();
+                assert!(refused.is_unavailable());
+                assert_eq!(error(&refused), unavailable, "with the fallback {fallback}");
+            })
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn a_driver_too_slow_counts_as_failed() {
+    let post = answering(&[("Letter", "3.00")]);
+    let env = [
+        ("SHIPPING_DRIVER", "slow,post"),
+        ("SHIPPING_FALLBACK", "none"),
+        ("SHIPPING_TIMEOUT", "1"),
+    ];
+    let provider = provider(&[("post", &post)]).extend("slow", async |_app| Ok(Slow));
+    let cluster = cluster_with(1, &env, provider).await;
+    cluster
+        .on(0, async || {
+            let quotes = Shipping::quote(&shipment()).await.unwrap();
+            assert_eq!(priced(&quotes), [row("post", "Letter", "3.00 GBP")]);
+            assert_eq!(
+                failed(&quotes),
+                [(
+                    "slow",
+                    "it didn't answer within 1s: raise SHIPPING_TIMEOUT if it's often this slow"
+                )]
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn no_options_when_every_driver_answers_with_none() {
+    let (courier, rates) = (answering(&[]), answering(&[("Standard", "4.99")]));
+    let env = [
+        ("SHIPPING_DRIVER", "courier"),
+        ("SHIPPING_FALLBACK", "rates"),
+    ];
+    let cluster = cluster_with(
+        1,
+        &env,
+        provider(&[("courier", &courier), ("rates", &rates)]),
+    )
+    .await;
+    cluster
+        .on(0, async || {
+            let refused = Shipping::quote(&shipment()).await.unwrap_err();
+            assert!(refused.is_no_options());
+            assert_eq!(
+                error(&refused),
+                Error::NoOptions {
+                    country: "GB".into()
+                }
+            );
+            assert_eq!(rates.asked(), 0, "the fallback is for failures");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn the_same_shipment_gets_the_same_ids_whatever_its_subtotal() {
+    let courier = answering(&[("Ground", "7.50"), ("Express", "12.00")]);
+    let env = [
+        ("SHIPPING_DRIVER", "courier"),
+        ("SHIPPING_CACHE_MINUTES", "0"),
+    ];
+    let cluster = cluster_with(1, &env, provider(&[("courier", &courier)])).await;
+    cluster
+        .on(0, async || {
+            let ids = async |shipment: Shipment| {
+                let quotes = Shipping::quote(&shipment).await.unwrap();
+                let mut ids: Vec<_> = quotes.options.into_iter().map(|option| option.id).collect();
+                // Free options all cost 0, which can change their order.
+                ids.sort();
+                ids
+            };
+            let first = ids(shipment()).await;
+            assert_eq!(first.len(), 2);
+            assert_ne!(first[0], first[1]);
+            assert_eq!(ids(shipment()).await, first);
+
+            let mut coupon = shipment();
+            coupon.subtotal = gbp("10.00");
+            coupon.free_shipping = true;
+            assert_eq!(ids(coupon).await, first);
+
+            let elsewhere = Shipment::to(Address::new("FR").postcode("75001"), gbp("42.00"));
+            assert!(ids(elsewhere).await.iter().all(|id| !first.contains(id)));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn markup_and_rounding_apply_to_live_drivers_only_and_free_shipping_to_all() {
+    let courier = answering(&[("Ground", "4.99")]);
+    let rates = answering(&[("Standard", "4.99")]);
+    let env = [
+        ("SHIPPING_DRIVER", "rates,courier"),
+        ("SHIPPING_MARKUP_PERCENT", "10"),
+        ("SHIPPING_MARKUP_AMOUNT", "1"),
+        ("SHIPPING_ROUND_TO", "0.25"),
+    ];
+    let cluster = cluster_with(
+        1,
+        &env,
+        provider(&[("courier", &courier), ("rates", &rates)]),
+    )
+    .await;
+    cluster
+        .on(0, async || {
+            let quotes = Shipping::quote(&shipment()).await.unwrap();
+            assert_eq!(
+                priced(&quotes),
+                [
+                    row("rates", "Standard", "4.99 GBP"),
+                    row("courier", "Ground", "6.50 GBP"),
+                ],
+                "4.99, then 5.49 at 10%, 6.49 with 1, and 6.50 at a step of 0.25"
+            );
+
+            let mut free = shipment();
+            free.free_shipping = true;
+            let quotes = Shipping::quote(&free).await.unwrap();
+            assert_eq!(quotes.options.len(), 2);
+            assert!(quotes.options.iter().all(|option| option.price == gbp("0")));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn the_cache_answers_a_live_drivers_second_quote_but_never_a_failure() {
+    let (courier, down, rates) = (
+        answering(&[("Ground", "7.50")]),
+        failing("down"),
+        answering(&[("Standard", "4.99")]),
+    );
+    let env = [("SHIPPING_DRIVER", "courier,down,rates")];
+    let drivers = [("courier", &courier), ("down", &down), ("rates", &rates)];
+    let cluster = cluster_with(1, &env, provider(&drivers)).await;
+    cluster
+        .on(0, async || {
+            let first = Shipping::quote(&shipment()).await.unwrap();
+            let second = Shipping::quote(&shipment()).await.unwrap();
+            assert_eq!(second, first);
+            assert_eq!((courier.asked(), down.asked(), rates.asked()), (1, 2, 2));
+
+            let euros = Shipment::to(
+                Address::new("GB").postcode("SW1A 1AA"),
+                Money::of(42, "EUR").unwrap(),
+            );
+            let quotes = Shipping::quote(&euros).await.unwrap();
+            assert_eq!(courier.asked(), 2, "the cache keeps each currency apart");
+            assert!(
+                quotes
+                    .options
+                    .iter()
+                    .all(|option| option.price.currency == euros.subtotal.currency)
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn confirm_returns_the_option_or_says_what_changed() {
+    let env = [("SHIPPING_DRIVER", "fake"), ("SHIPPING_FALLBACK", "none")];
+    let cluster = cluster_with(1, &env, ShippingServiceProvider::new()).await;
+    cluster
+        .on(0, async || {
+            let shipping = Shipping::fake().await;
+            let ground = |price| ShippingOption::new("Ground", gbp(price)).carrier("UPS");
+            shipping.respond("fake", [ground("7.50")]);
+            let chosen = Shipping::quote(&shipment()).await.unwrap().options[0].clone();
+            assert_eq!(
+                Shipping::confirm(&shipment(), &chosen).await.unwrap(),
+                chosen
+            );
+
+            // The customer's price is the one the provider gives now, not the one sent back.
+            let mut cheaper = chosen.clone();
+            cheaper.price = gbp("0.01");
+            let changed = Error::PriceChanged {
+                option: "Ground".into(),
+                was: gbp("0.01"),
+                now: gbp("7.50"),
+            };
+            let refused = Shipping::confirm(&shipment(), &cheaper).await.unwrap_err();
+            assert_eq!(error(&refused), changed);
+
+            shipping.respond("fake", [ground("8.00")]);
+            let refused = Shipping::confirm(&shipment(), &chosen).await.unwrap_err();
+            assert!(refused.is_price_changed());
+            assert_eq!(
+                error(&refused),
+                Error::PriceChanged {
+                    option: "Ground".into(),
+                    was: gbp("7.50"),
+                    now: gbp("8.00"),
+                }
+            );
+
+            let gone = Error::OptionGone {
+                option: "Ground".into(),
+            };
+            shipping.respond("fake", []);
+            let refused = Shipping::confirm(&shipment(), &chosen).await.unwrap_err();
+            assert_eq!(error(&refused), gone);
+
+            // A provider sent back from the browser must be one of the configured drivers.
+            shipping.respond("fake", [ground("7.50")]);
+            let mut elsewhere = chosen.clone();
+            elsewhere.provider = "rates".into();
+            let refused = Shipping::confirm(&shipment(), &elsewhere)
+                .await
+                .unwrap_err();
+            assert_eq!(error(&refused), gone);
+
+            shipping.fail("fake", "Shippo answered 503");
+            let refused = Shipping::confirm(&shipment(), &chosen).await.unwrap_err();
+            assert_eq!(
+                error(&refused),
+                Error::Unavailable {
+                    provider: "fake".into(),
+                    reason: "Shippo answered 503".into(),
+                }
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_named_driver_answers_alone_with_no_fallback() {
+    let (courier, rates) = (failing("courier"), answering(&[("Standard", "4.99")]));
+    let post = answering(&[("Letter", "3.00")]);
+    let env = [
+        ("SHIPPING_DRIVER", "courier"),
+        ("SHIPPING_FALLBACK", "rates"),
+    ];
+    let drivers = [("courier", &courier), ("post", &post), ("rates", &rates)];
+    let cluster = cluster_with(1, &env, provider(&drivers)).await;
+    cluster
+        .on(0, async || {
+            let refused = Shipping::driver("courier")
+                .quote(&shipment())
+                .await
+                .unwrap_err();
+            assert!(refused.is_unavailable());
+            assert_eq!(rates.asked(), 0);
+
+            let post = Shipping::driver("post");
+            let quotes = post.quote(&shipment()).await.unwrap();
+            assert_eq!(priced(&quotes), [row("post", "Letter", "3.00 GBP")]);
+            assert!(quotes.failures.is_empty() && !quotes.fallback);
+            let chosen = &quotes.options[0];
+            assert_eq!(&post.confirm(&shipment(), chosen).await.unwrap(), chosen);
+            let refused = Shipping::driver("rates").confirm(&shipment(), chosen).await;
+            assert!(
+                refused.unwrap_err().is_option_gone(),
+                "another driver's option"
+            );
+
+            let refused = Shipping::driver("pigeon")
+                .quote(&shipment())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error(&refused),
+                Error::UnknownDriver {
+                    name: "pigeon".into()
+                }
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn the_fake_answers_for_the_live_drivers_and_records_every_quote() {
+    // A driver the fake stands in for, which fails the test if it's asked.
+    let courier = failing("courier");
+    let rates = answering(&[("Standard", "4.99")]);
+    let env = [("SHIPPING_DRIVER", "courier,rates")];
+    let cluster = cluster_with(
+        1,
+        &env,
+        provider(&[("courier", &courier), ("rates", &rates)]),
+    )
+    .await;
+    cluster
+        .on(0, async || {
+            let shipping = Shipping::fake().await;
+            shipping.assert_nothing_quoted();
+
+            let quotes = Shipping::quote(&shipment()).await.unwrap();
+            assert_eq!(
+                priced(&quotes),
+                [
+                    row("rates", "Standard", "4.99 GBP"),
+                    row("courier", "Standard", "5.00 GBP"),
+                    row("courier", "Express", "15.00 GBP"),
+                ],
+                "the fake driver's options, and your own rates"
+            );
+            assert_eq!(courier.asked(), 0);
+
+            shipping.fail("courier", "courier answered 503");
+            let quotes = Shipping::quote(&shipment()).await.unwrap();
+            assert_eq!(failed(&quotes), [("courier", "courier answered 503")]);
+
+            shipping.assert_quoted_times(2);
+            shipping.assert_quoted(|shipment| shipment.destination.country == "GB");
+            let missed = std::panic::catch_unwind(|| {
+                shipping.assert_quoted(|shipment| shipment.destination.country == "FR");
+            });
+            let message = missed.unwrap_err().downcast::<String>().unwrap();
+            assert!(message.starts_with("no shipment quoted matches, of the 2 quoted:"));
+            let missed = std::panic::catch_unwind(|| shipping.assert_nothing_quoted());
+            let message = missed.unwrap_err().downcast::<String>().unwrap();
+            assert!(message.starts_with("expected 0 shipments quoted, but 2 were:"));
+
+            Shipping::fake().await.assert_nothing_quoted();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn quoting_without_the_provider_says_to_register_it() {
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .create();
+    app.scope(async || {
+        let refused = Shipping::quote(&shipment()).await.unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "ShippingServiceProvider isn't registered: add providers.add(ShippingServiceProvider::new()) to the application"
+        );
+    })
+    .await;
+}
+
+/// Every event's fields, as text, while it's the thread's subscriber.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Logs {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Line(String);
+        impl tracing::field::Visit for Line {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+                let _ = write!(self.0, "{}={value:?} ", field.name());
+            }
+        }
+        let mut line = Line(String::new());
+        event.record(&mut line);
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(line.0);
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn no_error_failure_or_log_line_holds_the_shippo_key() {
+    const KEY: &str = "never-show-this-shippo-key";
+    let logs = Logs::default();
+    let _logging = tracing::subscriber::set_default(logs.clone());
+    // With one dispatcher, tracing keeps the interest of the first thread to reach a callsite, and
+    // another test's thread has no subscriber: with two, every thread asks each one.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let (courier, post) = (failing("courier"), answering(&[("Letter", "3.00")]));
+    let env = [
+        ("SHIPPING_DRIVER", "slow,courier,post"),
+        ("SHIPPING_FALLBACK", "none"),
+        ("SHIPPING_TIMEOUT", "1"),
+        ("SHIPPO_API_KEY", KEY),
+    ];
+    let provider =
+        provider(&[("courier", &courier), ("post", &post)]).extend("slow", async |_app| Ok(Slow));
+    let cluster = cluster_with(1, &env, provider).await;
+    let shown = cluster
+        .on(0, async || {
+            let quotes = Shipping::quote(&shipment()).await.unwrap();
+            let refused = Shipping::driver("courier")
+                .quote(&shipment())
+                .await
+                .unwrap_err();
+            let chosen = &quotes.options[0];
+            let unconfirmed = Shipping::driver("courier")
+                .confirm(&shipment(), chosen)
+                .await
+                .unwrap_err();
+            format!("{quotes:?} {refused} {refused:?} {unconfirmed} {unconfirmed:?}")
+        })
+        .await;
+    let logged = logs
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .join("\n");
+    assert!(
+        logged.contains("provider=\"courier\"") && logged.contains("courier answered 503"),
+        "the failure is logged: {logged}"
+    );
+    assert!(logged.contains("provider=\"slow\""), "{logged}");
+    assert!(shown.contains("courier answered 503"), "{shown}");
+    assert!(!shown.contains(KEY) && !logged.contains(KEY));
+}
