@@ -11,6 +11,10 @@ use crate::Error;
 /// The most units a line can have.
 const MOST_UNITS: i64 = 1_000_000_000;
 
+/// The countries that write a postcode as the UK does: an outward code, then a three-character
+/// inward code, such as `SW1A 1AA`.
+const UK_FORMAT: [&str; 4] = ["GB", "GG", "IM", "JE"];
+
 /// What a quote prices: a destination, the order's subtotal, and optionally an origin, parcels,
 /// lines and free shipping. Make one with [`Shipment::to`]; the rest are setters. It's
 /// `Serialize` and `Deserialize`, so a cart can keep it in a session.
@@ -244,7 +248,8 @@ pub struct Address {
     pub city: Option<String>,
     /// The state, province or county, as the country codes it, such as `CA`.
     pub region: Option<String>,
-    /// The postcode or ZIP code.
+    /// The postcode or ZIP code. A quote and a confirm upper-case it with single spaces, and,
+    /// in the UK's format, one space before the inward code, so `m11ae` is `M1 1AE`.
     pub postcode: Option<String>,
     /// A phone number, which some carriers need.
     pub phone: Option<String>,
@@ -274,6 +279,24 @@ impl Address {
             phone: None,
             email: None,
         }
+    }
+
+    /// The postcode's outward and inward codes, upper case without spaces, when the country
+    /// writes it as the UK does: `m11ae` in `GB` is `("M1", "1AE")`. `None` in another country,
+    /// or for a postcode too short to have both.
+    pub(crate) fn postcode_parts(&self) -> Option<(String, String)> {
+        if !UK_FORMAT.contains(&self.country.as_str()) {
+            return None;
+        }
+        let spaceless = self
+            .postcode
+            .as_deref()?
+            .split_whitespace()
+            .collect::<String>()
+            .to_ascii_uppercase();
+        let inward = spaceless.len().checked_sub(3).filter(|&at| at >= 2)?;
+        let (outward, inward) = spaceless.split_at_checked(inward)?;
+        Some((outward.to_owned(), inward.to_owned()))
     }
 }
 
@@ -508,6 +531,19 @@ mod tests {
                 .fingerprint(0),
             base
         );
+    }
+
+    #[test]
+    fn splits_a_uk_format_postcode_into_its_outward_and_inward_codes() {
+        let parts = |country, postcode| Address::new(country).postcode(postcode).postcode_parts();
+        let split = |outward: &str, inward: &str| Some((outward.to_owned(), inward.to_owned()));
+        assert_eq!(parts("GB", " m1 1ae"), split("M1", "1AE"));
+        assert_eq!(parts("GB", "sw1a1aa"), split("SW1A", "1AA"));
+        assert_eq!(parts("IM", "IM1 1AA"), split("IM1", "1AA"));
+        assert_eq!(parts("GB", "E1"), None, "an outward code alone");
+        assert_eq!(parts("GB", "E1é 11"), None, "not split inside a character");
+        assert_eq!(parts("US", "94103"), None);
+        assert_eq!(Address::new("GB").postcode_parts(), None);
     }
 
     #[test]

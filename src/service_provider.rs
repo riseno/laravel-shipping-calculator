@@ -90,9 +90,10 @@ impl ServiceProvider for ShippingServiceProvider {
     fn register(&self, app: &mut Registrar) {
         app.migrations().add(migrations());
         // A refusal tells a JSON client what it is and why, in plain words, and leaves the
-        // developer's message, which names the calls to make, to the log.
+        // developer's message, which names the calls to make, to the log. Of the 5xx, only
+        // every provider down is the customer's to retry; the framework logs it at `error`.
         app.errors().render(|refusal: &Error, request, status| {
-            if status.is_server_error() {
+            if status.is_server_error() && !matches!(refusal, Error::Unavailable { .. }) {
                 return None;
             }
             // The message may echo an address the customer typed: no line of theirs in the log.

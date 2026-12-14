@@ -436,6 +436,11 @@ async fn the_cache_answers_a_live_drivers_second_quote_but_never_a_failure() {
             assert_eq!(second, first);
             assert_eq!((courier.asked(), down.asked(), rates.asked()), (1, 2, 2));
 
+            // However the postcode is typed, it's one shipment: the same ids, from the cache.
+            let typed = Shipment::to(Address::new("GB").postcode(" sw1a1aa"), gbp("42.00"));
+            assert_eq!(Shipping::quote(&typed).await.unwrap(), first);
+            assert_eq!(courier.asked(), 1);
+
             let euros = Shipment::to(
                 Address::new("GB").postcode("SW1A 1AA"),
                 Money::of(42, "EUR").unwrap(),
@@ -541,7 +546,12 @@ async fn checkout(Valid(input): Valid<Checkout>) -> laravel::Result<Json<Shippin
 #[tokio::test]
 async fn a_request_takes_the_address_and_the_chosen_option_as_its_input() {
     let cluster = cluster_of(1, |app| {
-        app.with_envs([("SHIPPING_DRIVER", "fake"), ("SHIPPING_FALLBACK", "none")])
+        let env = [
+            ("SHIPPING_DRIVER", "fake"),
+            ("SHIPPING_FALLBACK", "none"),
+            ("APP_DEBUG", "false"),
+        ];
+        app.with_envs(env)
             .with_providers(|providers| {
                 providers.add(ShippingServiceProvider::new());
             })
@@ -559,7 +569,7 @@ async fn a_request_takes_the_address_and_the_chosen_option_as_its_input() {
         .await;
     let chosen = &quotes.unwrap().options[0];
 
-    let typed = json!({ "country": "gb", "postcode": "EH1 1AA" });
+    let typed = json!({ "country": "gb", "postcode": "eh11aa" });
     for to in [json!(to), typed] {
         cluster.apps[0]
             .post("/checkout")
@@ -568,6 +578,22 @@ async fn a_request_takes_the_address_and_the_chosen_option_as_its_input() {
             .assert_ok()
             .assert_json(chosen);
     }
+
+    // Every provider down is the customer's to retry, so it's told so, not "Server Error".
+    cluster
+        .on(0, async || {
+            Shipping::fake().await.fail("fake", "Shippo answered 503");
+        })
+        .await;
+    cluster.apps[0]
+        .post("/checkout")
+        .json(json!({ "to": to, "chosen": chosen }))
+        .await
+        .assert_status(503)
+        .assert_exact_json(json!({
+            "message": "Shipping can't be worked out right now. Please try again in a few minutes.",
+            "error": "unavailable",
+        }));
 }
 
 #[tokio::test]

@@ -10,9 +10,10 @@ use serde_json::{Value, json};
 /// The package's async calls return a `laravel::Error` that carries it. Returned from a handler
 /// with `?`, a shipment the package can't quote answers `422`, a chosen option that changed
 /// `409`, every provider down `503`, and a setting that's wrong `500`. A request that expects
-/// JSON gets `{"message": .., "error": .., ..}`: the plain message, the code, and the error's
-/// fields, and the developer's message is logged at `debug`. [`ShippingError`] checks which it
-/// is, and [`Error::from_laravel`] gets it back to match on its fields:
+/// JSON, refused with a 4xx or a `503`, gets `{"message": .., "error": .., ..}`: the plain
+/// message, the code, and the error's fields, even with `APP_DEBUG` off; the developer's message
+/// is logged at `debug`, and a 503's at `error` too. [`ShippingError`] checks which it is, and
+/// [`Error::from_laravel`] gets it back to match on its fields:
 ///
 /// ```no_run
 /// use laravel_shipping_calculator::prelude::*;
@@ -31,10 +32,11 @@ use serde_json::{Value, json};
 pub enum Error {
     /// No provider answered, and no fallback did either: `provider` is the first that failed,
     /// and `reason` says why, in the developer's words, then, for a quote, what the fallback did.
-    /// It never carries a secret.
+    /// It never carries a secret, and a JSON client gets neither.
     #[error("{provider} couldn't quote the shipment ({reason})")]
     #[status(503)]
     Unavailable {
+        #[serde(skip)]
         provider: String,
         #[serde(skip)]
         reason: String,
@@ -306,9 +308,8 @@ mod tests {
             json!({
                 "message": "Shipping can't be worked out right now. Please try again in a few minutes.",
                 "error": "unavailable",
-                "provider": "shippo",
             }),
-            "why the provider failed stays in the log"
+            "which provider failed, and why, stays in the log"
         );
         assert_eq!(
             Error::invalid(

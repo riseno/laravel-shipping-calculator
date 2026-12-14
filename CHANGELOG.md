@@ -2,9 +2,10 @@
 
 ## Unreleased
 
-- Your own rates: `ShippingZone::named(..)` with countries, regions, postcode patterns or
-  everywhere, and `ShippingRate::flat`, `::by_weight` and `::by_price`, with free over, handling,
-  days and a carrier. The most specific zone wins. Zones can be set in code too.
+- Your own rates: `ShippingZone::named(..)` with countries, regions, postcode patterns (a whole
+  postcode, a UK outward code such as `E1`, or a prefix such as `E1*`) or everywhere, and
+  `ShippingRate::flat`, `::by_weight` and `::by_price`, with free over, handling, days and a
+  carrier. The most specific zone wins. Zones can be set in code too.
 - `Shipping::quote(&shipment)` asks every driver in `SHIPPING_DRIVER` at once, within
   `SHIPPING_TIMEOUT`, and combines their options into one list by price, with ids that are the
   same on every server. Your own rates answer when every driver fails.
@@ -19,10 +20,11 @@
 - Markup by percent and amount, rounding up to a multiple, and free shipping for live quotes.
 - Live quotes are cached for `SHIPPING_CACHE_MINUTES`, and one server at a time asks a driver.
 - `Shipping::fake()`, with `respond`, `fail` and assertions on what was quoted.
-- Errors that answer 422, 409, 503 or 500, with a customer's message and a code for JSON clients,
-  and a developer's message that says what to do: the zone and currencies of a zone with no rate
-  in the basket's, `GB` for `UK`, the driver a name is a typo of.
+- Errors that answer 422, 409, 503 or 500, with a customer's message and a code for JSON clients
+  but on a 500, and a developer's message that says what to do: the zone and currencies of a
+  zone with no rate in the basket's, `GB` for `UK`, the driver a name is a typo of.
 - `Address` and `ShippingOption` can be fields of a `#[laravel::input]` struct, and a quote
-  upper-cases a deserialized address's country, as `Address::new` does.
+  upper-cases a deserialized address's country, as `Address::new` does, and writes a postcode one
+  way, so `m11ae` and `M1 1AE` share the options' ids and the cache.
 - The `organization` feature: zones and rates per laravel-organization organization, as its
   scoped models, so a read or a write outside the organization's scope is refused.

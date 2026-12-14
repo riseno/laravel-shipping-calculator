@@ -95,7 +95,9 @@ impl PendingZone {
     }
 
     /// Applies it to postcodes of `country` that match one of `patterns`, without case or
-    /// spaces: exactly, or as a prefix ending in `*`, so `"SW*"` takes `SW1A 1AA`.
+    /// spaces: as a prefix ending in `*`, so `"E1*"` takes `E1 6AN` and `E10 5NP`; else whole
+    /// or, in the UK's format (`GB`, `GG`, `IM`, `JE`), as the outward code, so `"E1"` takes
+    /// `E1 6AN` but not `E10 5NP`.
     ///
     /// ```
     /// use laravel_shipping_calculator::ShippingZone;

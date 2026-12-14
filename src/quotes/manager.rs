@@ -308,7 +308,7 @@ struct Asking {
 
 impl Asking {
     /// `shipment` ready to ask about: from the configured origin unless it says, its countries
-    /// upper-cased, checked, and recorded by the fake.
+    /// and postcodes in one spelling, checked, and recorded by the fake.
     async fn new(shipment: &Shipment) -> laravel::Result<Self> {
         // First, as the settings are the provider's too.
         let manager = ShippingManager::current().await?;
@@ -320,6 +320,14 @@ impl Asking {
         // As `Address::new` does, for an address deserialized or changed since.
         for address in std::iter::once(&mut shipment.destination).chain(&mut shipment.origin) {
             address.country = address.country.trim().to_ascii_uppercase();
+            // However it's typed, a postcode is one shipment's: the same ids, and one cache entry.
+            address.postcode = match address.postcode_parts() {
+                Some((outward, inward)) => Some(format!("{outward} {inward}")),
+                None => address.postcode.as_deref().map(|postcode| {
+                    let words: Vec<_> = postcode.split_whitespace().collect();
+                    words.join(" ").to_ascii_uppercase()
+                }),
+            };
         }
         shipment.check()?;
         let faked = manager.faked();

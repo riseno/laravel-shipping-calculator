@@ -99,9 +99,12 @@ Weights and sizes keep the unit given, and compare by grams. A weight under 0, o
 less, is `Invalid`. Before any driver is asked a shipment is `Invalid` for a country that isn't
 two upper-case letters (the destination's or the origin's), a subtotal under 0, a line in another
 currency than the subtotal's, or a quantity outside 1 to 1,000,000,000. `UK` is two letters, so
-it passes, finds no zone and is `NoOptions`, saying to use `GB`. `Shipment`, `Address`, `Parcel`,
-`Line`, `Weight` and `Dimensions` are `Serialize` and `Deserialize`, and `Address` and
-`ShippingOption` can be fields of a `#[laravel::input]` struct.
+it passes, finds no zone and is `NoOptions`, saying to use `GB`. A quote and a confirm upper-case
+the countries and write each postcode one way, upper case with single spaces and, in the UK's
+format, one space before the inward code, so `m11ae` and `M1 1AE` get the same options' ids and
+one cache entry. `Shipment`, `Address`, `Parcel`, `Line`, `Weight` and `Dimensions` are
+`Serialize` and `Deserialize`, and `Address` and `ShippingOption` can be fields of a
+`#[laravel::input]` struct.
 
 ## Your own rates
 
@@ -113,7 +116,7 @@ The `rates` driver prices a shipment from the zones in the database and in `Ship
 | `ShippingZone::named(name)` | A zone being made: a `PendingZone` |
 | `.countries([..])` | Applies in these countries |
 | `.regions(country, [..])` | Applies in these regions of `country`, such as `"CA"` |
-| `.postcodes(country, [..])` | Applies at these postcodes of `country`: exact, or a prefix ending in `*` |
+| `.postcodes(country, [..])` | Applies at these postcodes of `country`: whole, an outward code, or a prefix ending in `*` |
 | `.everywhere()` | Applies anywhere |
 | `.rate(PendingRate)` | Adds a rate |
 | `.create().await`, or `.await` | Checks it, then writes the zone, its areas and its rates in one transaction |
@@ -129,7 +132,10 @@ The `rates` driver prices a shipment from the zones in the database and in `Ship
 
 **Which zone.** The most specific area that takes the destination wins: a postcode pattern, then a
 region, then a country, then everywhere. A tie goes to the database's zone made first, then the
-first zone in code. Postcodes match without case or spaces.
+first zone in code. Postcodes match without case or spaces. A pattern ending in `*` is a prefix:
+`E1*` takes `E1 6AN`, `E10 5NP` and `E1W 1AA`. Another is the whole postcode or, in the UK's
+format (`GB`, `GG`, `IM` and `JE`), its outward code: `E1` takes `E1 6AN`, not `E10 5NP` or
+`E1W 1AA`, and `750` doesn't take France's `75001`.
 
 **Which rates.** Every rate of that zone in the subtotal's currency whose band, if it has bands,
 takes the shipment. Above the last band a rate doesn't apply. The price is the flat price or the
@@ -302,8 +308,11 @@ name a client gets.
 | `Money(laravel_currency::Error)` | 422 | `money` | laravel-currency's message | Money laravel-currency refused |
 
 Returned from a handler with `?`, an error answers its status. A request that expects JSON and is
-refused with a 4xx gets the customer's message, the code and the error's fields; the developer's
-message is logged at `debug`. A 5xx gets the framework's own answer, as it's the app's to fix.
+refused with a 4xx or a 503 gets the customer's message, the code and the error's fields, even
+with `APP_DEBUG=false`, as the customer can fix the shipment or try again; the developer's message
+is logged at `debug`, and the framework logs a 503's at `error` too. A 500 gets the framework's
+own answer, as it's the app's to fix. Every provider down answers
+`{"message": "Shipping can't be worked out right now. Please try again in a few minutes.", "error": "unavailable"}`.
 
 ```json
 {
@@ -315,8 +324,9 @@ message is logged at `debug`. A 5xx gets the framework's own answer, as it's the
 }
 ```
 
-`Unavailable`'s and `NoOptions`' `reason`, `UnknownDriver`'s `advice` and `Invalid`'s developer's
-`message` are left out of the body, as they may echo the customer's address or the app's setup.
+`Unavailable`'s `provider` and `reason`, `NoOptions`' `reason`, `UnknownDriver`'s `advice` and
+`Invalid`'s developer's `message` are left out of the body, as they may echo the customer's
+address or the app's setup.
 
 ## The cache
 

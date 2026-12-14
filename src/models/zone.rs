@@ -47,7 +47,8 @@ pub struct ShippingZone {
 
 /// A place a zone applies: a country, a region of it, or postcodes in it; every column `""`
 /// is everywhere. Countries and regions are upper case; a postcode is an upper-case pattern
-/// without spaces, matched exactly or, ending in `*`, as a prefix.
+/// without spaces, matched as the whole postcode or, in the UK's format, its outward code, or,
+/// ending in `*`, as a prefix.
 ///
 /// ```no_run
 /// use laravel_shipping_calculator::prelude::*;
@@ -74,6 +75,6 @@ pub struct ShippingZoneArea {
     pub country: String,
     /// A region as the country codes it, such as `CA`, or `""` for all of the country.
     pub region: String,
-    /// A postcode pattern, such as `SW*` or `E16AN`, or `""` for any.
+    /// A postcode pattern, such as `SW*`, `E1` or `E16AN`, or `""` for any.
     pub postcode: String,
 }

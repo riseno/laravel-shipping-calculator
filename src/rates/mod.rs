@@ -270,15 +270,24 @@ fn in_other_currencies(shipment: &Shipment, zone: &str, currencies: &BTreeSet<Cu
 }
 
 /// A shipment's destination as areas have it: the country and region upper case, the postcode
-/// upper case without whitespace.
+/// and its outward code upper case without whitespace. Outside the UK's format, the outward
+/// code is the whole postcode.
 struct Destination {
     country: String,
     region: String,
     postcode: String,
+    outward: String,
 }
 
 impl Destination {
     fn of(address: &Address) -> Self {
+        let postcode = address
+            .postcode
+            .as_deref()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<String>()
+            .to_ascii_uppercase();
         Self {
             country: address.country.trim().to_ascii_uppercase(),
             region: address
@@ -287,22 +296,21 @@ impl Destination {
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_uppercase(),
-            postcode: address
-                .postcode
-                .as_deref()
-                .unwrap_or_default()
-                .split_whitespace()
-                .collect::<String>()
-                .to_ascii_uppercase(),
+            outward: address
+                .postcode_parts()
+                .map_or_else(|| postcode.clone(), |(outward, _)| outward),
+            postcode,
         }
     }
 
     /// How specifically an area takes it: 3 by its postcode pattern, 2 its region, 1 its
-    /// country, 0 everywhere. `None` when a part the area has doesn't match.
+    /// country, 0 everywhere. `None` when a part the area has doesn't match. A pattern ending in
+    /// `*` is a prefix of the postcode; another is the postcode or its outward code, so `E1`
+    /// takes `E1 6AN` but not `E10 5NP` or `E1W 1AA`.
     fn specificity(&self, country: &str, region: &str, postcode: &str) -> Option<u8> {
         let postcode_matches = match postcode.strip_suffix('*') {
             Some(prefix) => self.postcode.starts_with(prefix),
-            None => postcode.is_empty() || postcode == self.postcode,
+            None => postcode.is_empty() || postcode == self.postcode || postcode == self.outward,
         };
         let takes = (country.is_empty() || country == self.country)
             && (region.is_empty() || region == self.region)
@@ -465,6 +473,56 @@ mod tests {
                         "UK",
                         "World"
                     ]
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_postcode_pattern_is_an_outward_code_or_with_a_star_a_prefix() {
+        let zones = [
+            ShippingZone::named("World")
+                .everywhere()
+                .rate(flat("World")),
+            ShippingZone::named("UK").countries(["GB"]).rate(flat("UK")),
+            ShippingZone::named("E1")
+                .postcodes("GB", ["e1"])
+                .rate(flat("E1")),
+            ShippingZone::named("N1*")
+                .postcodes("GB", ["N1*"])
+                .rate(flat("N1*")),
+            ShippingZone::named("Jersey")
+                .postcodes("JE", ["JE2"])
+                .rate(flat("Jersey")),
+            ShippingZone::named("Paris")
+                .postcodes("FR", ["750"])
+                .rate(flat("Paris")),
+        ];
+        let to = |country, postcode| {
+            Shipment::to(Address::new(country).postcode(postcode), gbp("30.00"))
+        };
+        let shipments = [
+            to("GB", "E1 6AN"),
+            to("GB", "e16an"),
+            to("GB", "E10 5NP"),
+            to("GB", "E1W 1AA"),
+            to("GB", "N10 1AA"),
+            to("GB", "N1C 4AG"),
+            to("JE", "JE2 3AB"),
+            // Outside the UK's format, a plain pattern is the whole postcode.
+            to("FR", "75001"),
+        ];
+        let cluster = cluster(1).await;
+        cluster
+            .on(0, async || {
+                let offers = quote(&zones, &shipments).await;
+                let won: Vec<_> = offers
+                    .iter()
+                    .flat_map(|offered| services(offered))
+                    .collect();
+                assert_eq!(
+                    won,
+                    ["E1", "E1", "UK", "UK", "N1*", "N1*", "Jersey", "World"]
                 );
             })
             .await;

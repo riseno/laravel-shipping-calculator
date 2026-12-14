@@ -120,8 +120,9 @@ ShippingZone::named("Rest of the world").everywhere()
 - **Which zone**: the most specific area that takes the destination wins: a postcode pattern,
   then a region, then a country, then everywhere. Every rate of that zone that applies is an
   option. A tie goes to the database's zone made first, then to the first zone in code.
-- **Postcodes** match without case or spaces: exactly, or as a prefix ending in `*`, so `SW*`
-  takes `SW1A 1AA`.
+- **Postcodes** match without case or spaces. A pattern ending in `*` is a prefix: `E1*` takes
+  `E1 6AN`, `E10 5NP` and `E1W 1AA`. Another is the whole postcode or, in the UK's format (`GB`,
+  `GG`, `IM`, `JE`), its outward code: `E1` takes `E1 6AN`, not `E10 5NP` or `E1W 1AA`.
 - **A rate applies** when it's in the subtotal's currency and its band, if it has bands, takes
   the shipment: a weight band reads `shipment.weight()` (the parcels', else the lines'), a price
   band the subtotal. Above the last band the rate doesn't apply, so a merchant who ships anything
@@ -410,7 +411,8 @@ These are the defaults the package chose. Most can be set.
 - **Nothing to offer is an error**, `NoOptions`, a 422 with "We don't ship to this address.", not
   an empty list.
 - **Live quotes are kept 10 minutes**, by where and what is shipped and the currency, not the
-  subtotal: free shipping applies after the cache, and your own rates aren't cached.
+  subtotal: free shipping applies after the cache, and your own rates aren't cached. A postcode
+  is written one way first, so `m11ae` and `M1 1AE` share the entry and the options' ids.
 - **Markup rounds up**, so a merchant's markup is never short by a fraction of a cent.
 - **A named driver answers alone**: `Shipping::driver(..)` and `Shipping::confirm(..)` have no
   fallback.
@@ -419,9 +421,9 @@ These are the defaults the package chose. Most can be set.
 - **No events.** Quoting changes no state and runs on every cart view; the order records the
   option `confirm` returned.
 - **Refusals answer HTTP 422** (the shipment), **409** (the chosen option changed) **or 503**
-  (every provider down), and a wrong setting 500. A JSON request refused with a 4xx gets
-  `{"message", "error", ..}`, with the plain `message` for a customer; see
-  [Errors](docs/api.md#errors).
+  (every provider down), and a wrong setting 500. A JSON request refused with a 4xx or a 503
+  gets `{"message", "error", ..}`, with the plain `message` for a customer, even with
+  `APP_DEBUG=false`; see [Errors](docs/api.md#errors).
 
 ## Limits
 
