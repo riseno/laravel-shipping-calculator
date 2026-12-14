@@ -1,13 +1,13 @@
 //! The manager: drivers combined, failures, the fallback, the timeout, markup, the cache, confirm
-//! and the fake. `rates` is replaced by a driver of the test's, as its own tests are step 2's.
+//! and the fake. Drivers of the test's stand in for the live ones, and for `rates` where a test
+//! counts its calls or needs it to fail.
 
 mod common;
 
-use std::fmt::{self, Write as _};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 
-use common::{cluster_with, error, gbp};
+use common::{Logs, cluster_with, error, gbp};
 use laravel::testing::prelude::*;
 use laravel_shipping_calculator::prelude::*;
 
@@ -77,6 +77,15 @@ fn provider(drivers: &[(&str, &Canned)]) -> ShippingServiceProvider {
             })
         },
     )
+}
+
+/// Your own rates: a UK zone with Standard at 4.99.
+async fn uk() {
+    ShippingZone::named("UK")
+        .countries(["GB"])
+        .rate(ShippingRate::flat("Standard", gbp("4.99")))
+        .await
+        .unwrap();
 }
 
 fn shipment() -> Shipment {
@@ -174,23 +183,15 @@ async fn a_driver_that_fails_leaves_the_others_options_and_its_failure() {
 
 #[tokio::test]
 async fn the_fallback_answers_when_every_driver_fails() {
-    let courier = failing("courier");
-    let rates = answering(&[("Standard", "4.99")]);
-    let env = [
-        ("SHIPPING_DRIVER", "courier"),
-        ("SHIPPING_FALLBACK", "rates"),
-    ];
-    let cluster = cluster_with(
-        1,
-        &env,
-        provider(&[("courier", &courier), ("rates", &rates)]),
-    )
-    .await;
+    let env = [("SHIPPING_DRIVER", "fake"), ("SHIPPING_FALLBACK", "rates")];
+    let cluster = cluster_with(1, &env, ShippingServiceProvider::new()).await;
     cluster
         .on(0, async || {
+            uk().await;
+            Shipping::fake().await.fail("fake", "fake answered 503");
             let quotes = Shipping::quote(&shipment()).await.unwrap();
             assert_eq!(priced(&quotes), [row("rates", "Standard", "4.99 GBP")]);
-            assert_eq!(failed(&quotes), [("courier", "courier answered 503")]);
+            assert_eq!(failed(&quotes), [("fake", "fake answered 503")]);
             assert!(quotes.fallback);
         })
         .await;
@@ -313,21 +314,16 @@ async fn the_same_shipment_gets_the_same_ids_whatever_its_subtotal() {
 #[tokio::test]
 async fn markup_and_rounding_apply_to_live_drivers_only_and_free_shipping_to_all() {
     let courier = answering(&[("Ground", "4.99")]);
-    let rates = answering(&[("Standard", "4.99")]);
     let env = [
         ("SHIPPING_DRIVER", "rates,courier"),
         ("SHIPPING_MARKUP_PERCENT", "10"),
         ("SHIPPING_MARKUP_AMOUNT", "1"),
         ("SHIPPING_ROUND_TO", "0.25"),
     ];
-    let cluster = cluster_with(
-        1,
-        &env,
-        provider(&[("courier", &courier), ("rates", &rates)]),
-    )
-    .await;
+    let cluster = cluster_with(1, &env, provider(&[("courier", &courier)])).await;
     cluster
         .on(0, async || {
+            uk().await;
             let quotes = Shipping::quote(&shipment()).await.unwrap();
             assert_eq!(
                 priced(&quotes),
@@ -496,16 +492,11 @@ async fn a_named_driver_answers_alone_with_no_fallback() {
 async fn the_fake_answers_for_the_live_drivers_and_records_every_quote() {
     // A driver the fake stands in for, which fails the test if it's asked.
     let courier = failing("courier");
-    let rates = answering(&[("Standard", "4.99")]);
     let env = [("SHIPPING_DRIVER", "courier,rates")];
-    let cluster = cluster_with(
-        1,
-        &env,
-        provider(&[("courier", &courier), ("rates", &rates)]),
-    )
-    .await;
+    let cluster = cluster_with(1, &env, provider(&[("courier", &courier)])).await;
     cluster
         .on(0, async || {
+            uk().await;
             let shipping = Shipping::fake().await;
             shipping.assert_nothing_quoted();
 
@@ -556,51 +547,10 @@ async fn quoting_without_the_provider_says_to_register_it() {
     .await;
 }
 
-/// Every event's fields, as text, while it's the thread's subscriber.
-#[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<String>>>);
-
-impl tracing::Subscriber for Logs {
-    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-
-    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
-
-    fn event(&self, event: &tracing::Event<'_>) {
-        struct Line(String);
-        impl tracing::field::Visit for Line {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
-                let _ = write!(self.0, "{}={value:?} ", field.name());
-            }
-        }
-        let mut line = Line(String::new());
-        event.record(&mut line);
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(line.0);
-    }
-
-    fn enter(&self, _span: &tracing::span::Id) {}
-
-    fn exit(&self, _span: &tracing::span::Id) {}
-}
-
 #[tokio::test]
 async fn no_error_failure_or_log_line_holds_the_shippo_key() {
     const KEY: &str = "never-show-this-shippo-key";
-    let logs = Logs::default();
-    let _logging = tracing::subscriber::set_default(logs.clone());
-    // With one dispatcher, tracing keeps the interest of the first thread to reach a callsite, and
-    // another test's thread has no subscriber: with two, every thread asks each one.
-    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let (logs, _capturing) = Logs::capture();
     let (courier, post) = (failing("courier"), answering(&[("Letter", "3.00")]));
     let env = [
         ("SHIPPING_DRIVER", "slow,courier,post"),
@@ -626,11 +576,7 @@ async fn no_error_failure_or_log_line_holds_the_shippo_key() {
             format!("{quotes:?} {refused} {refused:?} {unconfirmed} {unconfirmed:?}")
         })
         .await;
-    let logged = logs
-        .0
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .join("\n");
+    let logged = logs.text();
     assert!(
         logged.contains("provider=\"courier\"") && logged.contains("courier answered 503"),
         "the failure is logged: {logged}"

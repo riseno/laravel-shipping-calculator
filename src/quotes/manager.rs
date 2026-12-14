@@ -4,9 +4,10 @@
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use laravel::cache;
+use laravel::cache::{self, LockTimeout};
 use laravel::container::{Container, Inject};
 use laravel::task;
+use laravel::time::ExactDuration;
 use laravel_currency::{ExactMoney, Money, Rounding};
 
 use super::{Failure, Quotes};
@@ -357,20 +358,42 @@ impl Asking {
     }
 
     /// Driver `name`'s answer from the cache, else from the driver, then kept for `cache_for`.
+    /// One server asks the driver at a time, and the others wait for its answer in the cache.
     /// A failure isn't kept, and a cache that fails only costs the driver a call.
     async fn cached(&self, name: &str) -> Result<Vec<ShippingOption>, String> {
         // The fingerprint leaves out the subtotal, and a driver prices in its currency.
         let currency = self.shipment.subtotal.currency;
         let key = format!("shipping:quotes:{name}:{currency}:{}", self.fingerprint);
-        match cache::get::<Vec<ShippingOption>>(&key).await {
-            Ok(Some(options)) => return Ok(options),
-            Ok(None) => {}
+        if let Some(options) = remembered(name, &key).await {
+            return Ok(options);
+        }
+        let timeout = self.settings.timeout;
+        let locked = match cache::lock(&format!("{key}:lock"), timeout) {
+            Ok(lock) => {
+                lock.block(timeout)
+                    .get(async || Ok(self.remember(name, &key).await))
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match locked {
+            Ok(answer) => answer,
+            // Another server asked for as long as a driver may take, and it hasn't answered.
+            Err(error) if error.is::<LockTimeout>() => Err(too_slow(timeout)),
             Err(error) => {
-                tracing::warn!(provider = name, "couldn't read the cached quotes: {error}");
+                tracing::warn!(provider = name, "couldn't lock the cached quotes: {error}");
+                self.remember(name, &key).await
             }
         }
+    }
+
+    /// The answer under `key`, else driver `name`'s, kept there.
+    async fn remember(&self, name: &str, key: &str) -> Result<Vec<ShippingOption>, String> {
+        if let Some(options) = remembered(name, key).await {
+            return Ok(options);
+        }
         let options = self.rates(name).await?;
-        if let Err(error) = cache::put(&key, &options, self.settings.cache_for).await {
+        if let Err(error) = cache::put(key, &options, self.settings.cache_for).await {
             tracing::warn!(provider = name, "couldn't cache the quotes: {error}");
         }
         Ok(options)
@@ -391,10 +414,7 @@ impl Asking {
                 Some(Error::Unavailable { reason, .. }) => reason.clone(),
                 _ => error.to_string(),
             }),
-            Err(_) => Err(format!(
-                "it didn't answer within {}: raise SHIPPING_TIMEOUT if it's often this slow",
-                self.settings.timeout
-            )),
+            Err(_) => Err(too_slow(self.settings.timeout)),
         }
     }
 
@@ -443,6 +463,21 @@ impl Asking {
             country: self.shipment.destination.country.clone(),
         }
     }
+}
+
+/// The answer kept under `key`, if there's one; a cache that fails is logged.
+async fn remembered(name: &str, key: &str) -> Option<Vec<ShippingOption>> {
+    cache::get(key)
+        .await
+        .inspect_err(|error| {
+            tracing::warn!(provider = name, "couldn't read the cached quotes: {error}");
+        })
+        .ok()
+        .flatten()
+}
+
+fn too_slow(timeout: ExactDuration) -> String {
+    format!("it didn't answer within {timeout}: raise SHIPPING_TIMEOUT if it's often this slow")
 }
 
 fn gone(chosen: &ShippingOption) -> Error {

@@ -8,12 +8,15 @@
 
 #![allow(dead_code, reason = "each test file uses some of these")]
 
+use std::fmt::{self, Write as _};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use laravel::db;
 use laravel::testing::prelude::*;
 use laravel_shipping_calculator::prelude::*;
+use tracing::span;
 
 /// Several instances of one application on one database.
 pub struct Cluster {
@@ -171,4 +174,69 @@ pub fn error(error: &laravel::Error) -> Error {
     Error::from_laravel(error)
         .cloned()
         .unwrap_or_else(|| panic!("not the package's error: {error}"))
+}
+
+/// Every span's and event's fields, as `name=value` text, from [`Logs::capture`] until its guard
+/// drops.
+#[derive(Clone, Default)]
+pub struct Logs(Arc<Mutex<String>>);
+
+impl Logs {
+    /// This thread's logs, while the guard lives. With one dispatcher, tracing keeps the interest
+    /// of the first thread to reach a callsite, and another test's thread has no subscriber: with
+    /// a second, every thread asks each one.
+    pub fn capture() -> (Self, impl Sized) {
+        let logs = Self::default();
+        let guard = tracing::subscriber::set_default(logs.clone());
+        let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        (logs, (guard, second))
+    }
+
+    pub fn text(&self) -> String {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn push(&self, record: impl FnOnce(&mut Fields)) {
+        let mut fields = Fields(String::new());
+        record(&mut fields);
+        let mut text = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        text.push_str(&fields.0);
+        text.push('\n');
+    }
+}
+
+struct Fields(String);
+
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+        let _ = write!(self.0, "{}={value:?} ", field.name());
+    }
+}
+
+impl tracing::Subscriber for Logs {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, span: &span::Attributes<'_>) -> span::Id {
+        self.push(|fields| span.record(fields));
+        span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &span::Id, values: &span::Record<'_>) {
+        self.push(|fields| values.record(fields));
+    }
+
+    fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        self.push(|fields| event.record(fields));
+    }
+
+    fn enter(&self, _: &span::Id) {}
+
+    fn exit(&self, _: &span::Id) {}
 }

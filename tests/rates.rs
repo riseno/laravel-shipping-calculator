@@ -215,3 +215,36 @@ async fn a_refused_zone_or_rate_writes_nothing() {
         })
         .await;
 }
+
+#[cfg(feature = "organization")]
+#[tokio::test]
+async fn add_rate_writes_the_rate_in_its_zones_organization() {
+    use laravel_organization::Organization;
+
+    let acme: Organization = serde_json::from_value(serde_json::json!({
+        "id": 42, "owner_id": 1, "name": "Acme", "slug": "acme", "personal": false,
+        "settings": {}, "deleted_at": null, "suspended_at": null,
+        "created_at": "2026-12-13T09:00:00Z", "updated_at": "2026-12-13T09:00:00Z",
+    }))
+    .unwrap();
+    let cluster = cluster(1).await;
+    cluster
+        .on(0, async || {
+            acme.make_current();
+            let zone = ShippingZone::named("Acme's UK")
+                .countries(["GB"])
+                .await
+                .unwrap();
+            Organization::forget_current();
+            let express = zone
+                .add_rate(ShippingRate::flat("Express", gbp("9.99")))
+                .await
+                .unwrap();
+            assert_eq!(
+                (zone.organization_id, express.organization_id),
+                (42, 42),
+                "the zone's organization, not the current one"
+            );
+        })
+        .await;
+}

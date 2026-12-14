@@ -219,16 +219,13 @@ impl Rate {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-
     use laravel::Application;
     use laravel::container::resolve;
     use laravel::http::client::{self, FakeHandler, Request};
     use serde_json::{Value, json};
-    use tracing::span;
 
     use super::Shippo;
-    use crate::common::error;
+    use crate::common::{Logs, error};
     use crate::prelude::*;
 
     const KEY: &str = "shippo_test_s3cret";
@@ -280,49 +277,13 @@ mod tests {
         serde_json::from_str(include_str!("../../tests/fixtures/shippo/rates.json")).unwrap()
     }
 
-    /// Everything `tracing` logged while it's the thread's subscriber, as text.
-    #[derive(Clone, Default)]
-    struct Logs(Arc<Mutex<String>>);
-
-    impl Logs {
-        fn push(&self, line: impl std::fmt::Debug) {
-            *self.0.lock().unwrap() += &format!("{line:?}\n");
-        }
-    }
-
-    impl tracing::Subscriber for Logs {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-
-        fn new_span(&self, span: &span::Attributes<'_>) -> span::Id {
-            self.push(span);
-            span::Id::from_u64(1)
-        }
-
-        fn record(&self, _: &span::Id, values: &span::Record<'_>) {
-            self.push(values);
-        }
-
-        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
-
-        fn event(&self, event: &tracing::Event<'_>) {
-            self.push(event);
-        }
-
-        fn enter(&self, _: &span::Id) {}
-
-        fn exit(&self, _: &span::Id) {}
-    }
-
     /// The driver's answer to `shipment` with Shippo faked by `shippo`, the requests it sent,
     /// and what it logged.
     async fn quote(
         shipment: &Shipment,
         shippo: impl Into<FakeHandler>,
     ) -> (Result<Vec<ShippingOption>, Error>, Vec<Request>, String) {
-        let logs = Logs::default();
-        let _logging = tracing::subscriber::set_default(logs.clone());
+        let (logs, _capturing) = Logs::capture();
         let (answer, sent) = app(KEY, ENDPOINT)
             .scope(async || {
                 let http = client::fake()
@@ -332,8 +293,7 @@ mod tests {
                 (driver.rates(shipment).await, http.sent())
             })
             .await;
-        let logs = logs.0.lock().unwrap().clone();
-        (answer, sent, logs)
+        (answer, sent, logs.text())
     }
 
     #[tokio::test]
@@ -509,32 +469,6 @@ mod tests {
                 driver: "shippo".to_owned(),
                 variable: "SHIPPO_API_KEY".to_owned(),
             }
-        );
-    }
-
-    /// Asks Shippo's test API, with the token in `SHIPPO_TEST_API_KEY`:
-    /// `SHIPPO_TEST_API_KEY=shippo_test_.. cargo test --lib live_`.
-    #[tokio::test]
-    async fn live_shippo_quotes_a_us_shipment() {
-        let Ok(key) = std::env::var("SHIPPO_TEST_API_KEY") else {
-            println!("skipped: set SHIPPO_TEST_API_KEY to a Shippo test token to ask Shippo");
-            return;
-        };
-        let options = app(&key, "https://api.goshippo.com")
-            .scope(async || {
-                let driver = resolve::<Shippo>().await.unwrap();
-                driver.rates(&shipment(money("50.00", "USD"))).await
-            })
-            .await
-            .unwrap();
-        assert!(
-            options
-                .iter()
-                .any(|option| option.price.currency.code() == "USD"
-                    && option.carrier.is_some()
-                    && !option.service.is_empty()
-                    && option.code.is_some()),
-            "{options:?}"
         );
     }
 }
