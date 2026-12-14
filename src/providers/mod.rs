@@ -37,7 +37,8 @@ pub trait RateProvider: Send + Sync + 'static {
     /// # Errors
     ///
     /// Whatever kept it from pricing the shipment, in words that name the provider and never a
-    /// secret, such as [`Error::Invalid`] for a shipment it can't take.
+    /// secret, such as [`Error::Invalid`] for a shipment it can't take. [`Error::NoOptions`]
+    /// isn't a failure: it's no option, and its `reason` tells the developer why.
     fn rates(
         &self,
         shipment: &Shipment,
@@ -110,9 +111,51 @@ impl Drivers {
         name: &str,
         app: Container,
     ) -> laravel::Result<Arc<dyn Provider>> {
-        let factory = self.0.get(name).ok_or_else(|| Error::UnknownDriver {
-            name: name.to_owned(),
-        })?;
+        let factory = self.0.get(name).ok_or_else(|| self.unknown(name))?;
         factory(app).await
     }
+
+    /// The error of `name`, which no driver has: the name it's a typo of, else the names.
+    pub(crate) fn unknown(&self, name: &str) -> Error {
+        let mut names: Vec<&str> = self.0.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        // A typo is at most an edit in every three characters, such as `rate` or `shipo`.
+        let typo = names
+            .iter()
+            .map(|known| (edits(name, known), *known))
+            .filter(|(edits, _)| *edits <= name.chars().count() / 3)
+            .min();
+        let advice = match typo {
+            Some((_, known)) => format!("did you mean `{known}`?"),
+            None => {
+                let last = names.pop().unwrap_or_default();
+                format!(
+                    "use {} or {last}, or register it with ShippingServiceProvider::new().extend(\"{name}\", ..)",
+                    names.join(", ")
+                )
+            }
+        };
+        Error::UnknownDriver {
+            name: name.to_owned(),
+            advice,
+        }
+    }
+}
+
+/// The characters to add, drop or change to make `from` into `to`: their Levenshtein distance.
+fn edits(from: &str, to: &str) -> usize {
+    let to: Vec<char> = to.chars().collect();
+    let mut row: Vec<usize> = (0..=to.len()).collect();
+    for (i, a) in from.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, b) in to.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (above + 1)
+                .min(row[j] + 1)
+                .min(diagonal + usize::from(a != *b));
+            diagonal = above;
+        }
+    }
+    row[to.len()]
 }

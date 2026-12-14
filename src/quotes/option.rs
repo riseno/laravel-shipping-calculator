@@ -1,5 +1,6 @@
 //! One way to ship, as a provider prices it.
 
+use laravel::validation::Validate;
 use laravel_currency::Money;
 use serde::{Deserialize, Serialize};
 
@@ -17,7 +18,7 @@ use super::sha256_hex;
 /// assert_eq!(ground.days, Some(3));
 /// # Ok::<_, laravel_currency::Error>(())
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Validate)]
 #[non_exhaustive]
 pub struct ShippingOption {
     /// An opaque id, the same for the same shipment, provider and service: what a form sends

@@ -1,6 +1,12 @@
 //! The `organization` feature: each laravel-organization `Organization` has zones and rates of
 //! its own. Without the feature, everything is organization `0`.
 
+#[cfg(feature = "organization")]
+use laravel::model::Changes;
+use laravel::model::{Draft, Hooks};
+
+use crate::{ShippingRate, ShippingZone, ShippingZoneArea};
+
 /// The current organization's id, or `0` outside one.
 #[cfg(feature = "organization")]
 pub(crate) fn current_organization() -> i64 {
@@ -13,32 +19,33 @@ pub(crate) const fn current_organization() -> i64 {
     0
 }
 
-// laravel-rust 0.3's `#[model]` makes `find` and the route binding with no scope, so the scoped
-// paths are laravel-organization's: `ShippingZone::scoped().get()`, `Scoped<ShippingZone>` and
-// `ShippingZone::without_organization_scope()`. Not `#[belongs_to_organization]`: its guard would
-// fail this package's own queries, and every guest's quote.
-#[cfg(feature = "organization")]
-mod tenant {
-    use laravel::db::Builder;
-    use laravel_organization::__private::{Level, TenantColumn};
-    use laravel_organization::BelongsToTenant;
-
-    use crate::{ShippingRate, ShippingZone, ShippingZoneArea};
-
-    macro_rules! belongs_to_organization {
-        ($($model:ty),*) => {$(
-            impl BelongsToTenant for $model {
-                const __TENANT: TenantColumn<Self> = TenantColumn {
-                    level: Level::Organization,
-                    column: Self::organization_id,
-                };
-
-                fn __query() -> Builder<Self> {
-                    Self::query()
+// With the feature, `#[belongs_to_organization]` makes the tables known to laravel-organization's
+// guard, and its hooks, called last as it asks, check each write.
+macro_rules! hooks {
+    ($($model:ty),*) => {$(
+        /// A new one belongs to the current organization, unless the create names one. With the
+        /// `organization` feature, a write to another organization's row is refused.
+        impl Hooks for $model {
+            async fn creating(draft: &mut Draft<Self>) -> laravel::Result<()> {
+                if draft.get(Self::organization_id).is_none() {
+                    draft.set(Self::organization_id, current_organization());
                 }
+                #[cfg(feature = "organization")]
+                laravel_organization::hooks::creating(draft)?;
+                Ok(())
             }
-        )*};
-    }
 
-    belongs_to_organization!(ShippingZone, ShippingZoneArea, ShippingRate);
+            #[cfg(feature = "organization")]
+            async fn updating(&mut self, changes: &Changes<Self>) -> laravel::Result<()> {
+                laravel_organization::hooks::updating(self, changes).await
+            }
+
+            #[cfg(feature = "organization")]
+            async fn deleting(&self) -> laravel::Result<()> {
+                laravel_organization::hooks::deleting(self).await
+            }
+        }
+    )*};
 }
+
+hooks!(ShippingZone, ShippingZoneArea, ShippingRate);

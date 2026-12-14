@@ -6,6 +6,6 @@ mod values;
 mod zone;
 
 pub use builder::{BandLimit, PendingRate, PendingZone};
-pub use rate::{PriceBand, RateRule, ShippingRate, WeightBand};
+pub use rate::{PriceBand, RateRule, ShippingRate, ShippingRateUpdate, WeightBand};
 pub use values::OptionalMoney;
-pub use zone::{ShippingZone, ShippingZoneArea};
+pub use zone::{ShippingZone, ShippingZoneArea, ShippingZoneAreaUpdate, ShippingZoneUpdate};

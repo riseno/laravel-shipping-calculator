@@ -75,21 +75,33 @@ impl Shipping {
         let Some(first) = failures.first() else {
             return Err(asking.no_options().into());
         };
-        let fallback = asking
-            .settings
-            .fallback_driver()
-            .filter(|fallback| !drivers.iter().any(|name| name == fallback));
         // A fallback with nothing to offer leaves the failure standing: the driver that failed
         // might ship there, so "we don't ship to this address" would be a guess.
-        if let Some(fallback) = fallback
-            && let Ok(options) = asking.ask(fallback).await
-            && !options.is_empty()
-        {
-            return Ok(Quotes::new(options, failures, true));
-        }
+        let fallback = match asking.settings.fallback_driver() {
+            None => "SHIPPING_FALLBACK is none: set it to rates for your own rates to answer when a provider is down".to_owned(),
+            Some(fallback) => {
+                // Asked with the drivers already, it had nothing or failed.
+                let failed = if drivers.iter().any(|name| name == fallback) {
+                    failures.iter().any(|failure| failure.provider == fallback)
+                } else {
+                    match asking.ask(fallback).await {
+                        Ok(options) if !options.is_empty() => {
+                            return Ok(Quotes::new(options, failures, true));
+                        }
+                        answer => answer.is_err(),
+                    }
+                };
+                if failed {
+                    format!("{fallback}, the fallback, failed too")
+                } else {
+                    let country = &asking.shipment.destination.country;
+                    format!("{fallback}, the fallback, had nothing for {country}")
+                }
+            }
+        };
         Err(Error::Unavailable {
             provider: first.provider.clone(),
-            reason: first.reason.clone(),
+            reason: format!("{}; {fallback}", first.reason),
         }
         .into())
     }
@@ -290,6 +302,8 @@ struct Asking {
     settings: ShippingConfig,
     shipment: Shipment,
     fingerprint: String,
+    /// Why a driver had no option, when it said.
+    why_none: Mutex<Option<String>>,
 }
 
 impl Asking {
@@ -314,6 +328,7 @@ impl Asking {
             faked,
             settings,
             shipment,
+            why_none: Mutex::default(),
         })
     }
 
@@ -340,7 +355,18 @@ impl Asking {
         let live = name != OWN_RATES;
         let answer = match &self.faked {
             Some(fake) if live => fake.answer(name, &self.shipment).await,
-            _ if live && !self.settings.cache_for.is_zero() => self.cached(name).await,
+            _ if live && !self.settings.cache_for.is_zero() => match self.cached(name).await {
+                Some(answer) => answer,
+                None => {
+                    // The request that asked the driver logs its failure.
+                    let timeout = self.settings.timeout;
+                    tracing::debug!(provider = name, "waited {timeout} for {name}'s quotes");
+                    return Err(Failure {
+                        provider: name.to_owned(),
+                        reason: too_slow(timeout),
+                    });
+                }
+            },
             _ => self.rates(name).await,
         };
         let currency = self.shipment.subtotal.currency;
@@ -375,7 +401,11 @@ impl Asking {
         });
         priced.map_err(|reason| {
             // The reason may echo an address the customer typed: no line of theirs in the log.
-            tracing::warn!(provider = name, "{}", reason.replace(char::is_control, " "));
+            let logged = reason.replace(char::is_control, " ");
+            tracing::warn!(
+                provider = name,
+                "{name} couldn't quote the shipment ({logged})"
+            );
             Failure {
                 provider: name.to_owned(),
                 reason,
@@ -384,14 +414,15 @@ impl Asking {
     }
 
     /// Driver `name`'s answer from the cache, else from the driver, then kept for `cache_for`.
-    /// One server asks the driver at a time, and the others wait for its answer in the cache.
-    /// A failure isn't kept, and a cache that fails only costs the driver a call.
-    async fn cached(&self, name: &str) -> Result<Vec<ShippingOption>, String> {
+    /// One request asks the driver at a time, and the others wait for its answer in the cache:
+    /// none when it hasn't answered within the timeout. A failure isn't kept, and a cache that
+    /// fails only costs the driver a call.
+    async fn cached(&self, name: &str) -> Option<Result<Vec<ShippingOption>, String>> {
         // The fingerprint leaves out the subtotal, and a driver prices in its currency.
         let currency = self.shipment.subtotal.currency;
         let key = format!("shipping:quotes:{name}:{currency}:{}", self.fingerprint);
         if let Some(options) = remembered(name, &key).await {
-            return Ok(options);
+            return Some(Ok(options));
         }
         let timeout = self.settings.timeout;
         let locked = match cache::lock(&format!("{key}:lock"), timeout) {
@@ -403,12 +434,15 @@ impl Asking {
             Err(error) => Err(error),
         };
         match locked {
-            Ok(answer) => answer,
-            // Another server asked for as long as a driver may take, and it hasn't answered.
-            Err(error) if error.is::<LockTimeout>() => Err(too_slow(timeout)),
+            Ok(answer) => Some(answer),
+            // Another request asked for as long as a driver may take, and it hasn't answered.
+            Err(error) if error.is::<LockTimeout>() => None,
             Err(error) => {
-                tracing::warn!(provider = name, "couldn't lock the cached quotes: {error}");
-                self.remember(name, &key).await
+                tracing::warn!(
+                    provider = name,
+                    "couldn't lock {name}'s cached quotes: {error}"
+                );
+                Some(self.remember(name, &key).await)
             }
         }
     }
@@ -420,7 +454,7 @@ impl Asking {
         }
         let options = self.rates(name).await?;
         if let Err(error) = cache::put(key, &options, self.settings.cache_for).await {
-            tracing::warn!(provider = name, "couldn't cache the quotes: {error}");
+            tracing::warn!(provider = name, "couldn't cache {name}'s quotes: {error}");
         }
         Ok(options)
     }
@@ -438,6 +472,11 @@ impl Asking {
             // A driver's own `Unavailable` gives its reason, which the manager's wraps again.
             Ok(Err(error)) => Err(match Error::from_laravel(&error) {
                 Some(Error::Unavailable { reason, .. }) => reason.clone(),
+                Some(Error::NoOptions { reason, .. }) => {
+                    let mut why = self.why_none.lock().unwrap_or_else(PoisonError::into_inner);
+                    why.get_or_insert_with(|| reason.clone());
+                    return Ok(Vec::new());
+                }
                 _ => error.to_string(),
             }),
             Err(_) => Err(too_slow(self.settings.timeout)),
@@ -447,10 +486,7 @@ impl Asking {
     /// Driver `name`'s options, with no fallback.
     async fn only(&self, name: &str) -> laravel::Result<Vec<ShippingOption>> {
         if !self.manager.drivers.contains(name) {
-            return Err(Error::UnknownDriver {
-                name: name.to_owned(),
-            }
-            .into());
+            return Err(self.manager.drivers.unknown(name).into());
         }
         self.ask(name).await.map_err(|failure| {
             Error::Unavailable {
@@ -485,8 +521,19 @@ impl Asking {
     }
 
     fn no_options(&self) -> Error {
+        let country = &self.shipment.destination.country;
+        let why = self
+            .why_none
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let reason = why.unwrap_or_else(|| match country.as_str() {
+            "UK" => "the United Kingdom's ISO 3166-1 code is GB, not UK".to_owned(),
+            _ => format!("add a zone that covers {country} with ShippingZone::named(..), or check what the providers in SHIPPING_DRIVER offer"),
+        });
         Error::NoOptions {
-            country: self.shipment.destination.country.clone(),
+            country: country.clone(),
+            reason,
         }
     }
 }
@@ -496,7 +543,10 @@ async fn remembered(name: &str, key: &str) -> Option<Vec<ShippingOption>> {
     cache::get(key)
         .await
         .inspect_err(|error| {
-            tracing::warn!(provider = name, "couldn't read the cached quotes: {error}");
+            tracing::warn!(
+                provider = name,
+                "couldn't read {name}'s cached quotes: {error}"
+            );
         })
         .ok()
         .flatten()
@@ -547,11 +597,12 @@ mod tests {
     use laravel::testing::prelude::*;
 
     use super::*;
-    use crate::common::{cluster_with, error, gbp};
+    use crate::common::{Logs, cluster_with, error, gbp};
     use crate::{Address, ShippingServiceProvider};
 
     #[tokio::test]
     async fn a_quote_waiting_on_another_servers_lock_gives_up_at_the_timeout() {
+        let (logs, _capturing) = Logs::capture();
         let env = [("SHIPPING_DRIVER", "fake"), ("SHIPPING_TIMEOUT", "1")];
         let cluster = cluster_with(1, &env, ShippingServiceProvider::new()).await;
         cluster
@@ -574,6 +625,15 @@ mod tests {
                 assert!(Shipping::driver("fake").quote(&shipment).await.is_ok());
             })
             .await;
+        let logged = logs.text();
+        assert!(
+            logged.contains("level=DEBUG message=waited 1s for fake's quotes"),
+            "{logged}"
+        );
+        assert!(
+            !logged.contains("level=WARN"),
+            "the server that asked logs the failure: {logged}"
+        );
     }
 
     #[test]

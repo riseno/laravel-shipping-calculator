@@ -15,8 +15,13 @@
 - A driver's option under 0 or in another currency fails the driver; a service offered twice is
   offered once, at the cheaper price.
 - Drivers of your own: `impl RateProvider`, named with `ShippingServiceProvider::new().extend(..)`.
+  A driver's `NoOptions` is no option, not a failure.
 - Markup by percent and amount, rounding up to a multiple, and free shipping for live quotes.
 - Live quotes are cached for `SHIPPING_CACHE_MINUTES`, and one server at a time asks a driver.
 - `Shipping::fake()`, with `respond`, `fail` and assertions on what was quoted.
-- Errors that answer 422, 409, 503 or 500, with a customer's message and a code for JSON clients.
-- The `organization` feature: zones and rates per laravel-organization organization.
+- Errors that answer 422, 409, 503 or 500, with a customer's message and a code for JSON clients,
+  and a developer's message that says what to do: the zone and currencies of a zone with no rate
+  in the basket's, `GB` for `UK`, the driver a name is a typo of.
+- `Address` and `ShippingOption` can be fields of a `#[laravel::input]` struct.
+- The `organization` feature: zones and rates per laravel-organization organization, as its
+  scoped models, so a read or a write outside the organization's scope is refused.

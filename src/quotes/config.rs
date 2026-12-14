@@ -7,6 +7,7 @@ use laravel::config::Section;
 use laravel::numeric::Decimal;
 use laravel::time::ExactDuration;
 
+use crate::providers::Drivers;
 use crate::{Address, Error, PendingZone};
 
 /// The fallback's value that turns it off: a blank variable counts as unset, so it can't be "".
@@ -31,7 +32,7 @@ const NO_FALLBACK: &str = "none";
 /// `[redacted]`.
 ///
 /// ```no_run
-/// use laravel::foundation::Application;
+/// use laravel::Application;
 /// use laravel_shipping_calculator::prelude::*;
 ///
 /// # fn example() {
@@ -120,9 +121,9 @@ impl ShippingConfig {
             .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case(NO_FALLBACK))
     }
 
-    /// The settings' error, if one is out of range, names a driver `known` doesn't, or leaves a
+    /// The settings' error, if one is out of range, names a driver not in `drivers`, or leaves a
     /// driver without what it needs, or a zone is one `.create()` would refuse.
-    pub(crate) fn check(&self, known: impl Fn(&str) -> bool) -> Result<(), Error> {
+    pub(crate) fn check(&self, drivers: &Drivers) -> Result<(), Error> {
         if self.drivers.is_empty() {
             return Err(Error::config(
                 "SHIPPING_DRIVER",
@@ -135,25 +136,27 @@ impl ShippingConfig {
             .map(String::as_str)
             .chain(self.fallback_driver());
         for name in named.clone() {
-            if known(name) {
+            if drivers.contains(name) {
                 continue;
             }
             // Only production has no fake.
             if name == "fake" {
                 let in_drivers = self.drivers.iter().any(|driver| driver == "fake");
+                let setting = if in_drivers {
+                    "SHIPPING_DRIVER"
+                } else {
+                    "SHIPPING_FALLBACK"
+                };
                 return Err(Error::config(
-                    if in_drivers {
-                        "SHIPPING_DRIVER"
-                    } else {
-                        "SHIPPING_FALLBACK"
-                    },
-                    "names fake, which prices every order 5.00 or 15.00: production has no fake \
-                     but one the application extends",
+                    setting,
+                    format!(
+                        "names fake, which prices every order 5.00 or 15.00: production has none \
+                         but one the application extends, so take fake out of {setting}, or set \
+                         APP_ENV=local to try it"
+                    ),
                 ));
             }
-            return Err(Error::UnknownDriver {
-                name: name.to_owned(),
-            });
+            return Err(drivers.unknown(name));
         }
         if named.clone().any(|name| name == "shippo")
             && self
@@ -225,7 +228,7 @@ mod tests {
 
     fn refusal(config: &ShippingConfig) -> String {
         config
-            .check(|name| ["rates", "shippo"].contains(&name))
+            .check(&Drivers::new(&[], true))
             .unwrap_err()
             .to_string()
     }
@@ -240,7 +243,7 @@ mod tests {
             (10, 600)
         );
         assert_eq!(defaults.shippo_endpoint, "https://api.goshippo.com");
-        assert!(defaults.check(|name| name == "rates").is_ok());
+        assert!(defaults.check(&Drivers::new(&[], true)).is_ok());
 
         let set = config(&[
             ("SHIPPING_DRIVER", " rates, shippo ,"),
@@ -270,7 +273,7 @@ mod tests {
         }
         assert!(
             config(&[("SHIPPING_CACHE_MINUTES", "0")])
-                .check(|_| true)
+                .check(&Drivers::new(&[], true))
                 .is_ok()
         );
 

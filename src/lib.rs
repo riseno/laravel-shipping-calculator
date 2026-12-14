@@ -28,7 +28,7 @@ pub mod prelude {
     pub use crate::{
         Address, Dimensions, Error, Line, Parcel, Quotes, RateProvider, Shipment, Shipping,
         ShippingConfig, ShippingError, ShippingOption, ShippingRate, ShippingServiceProvider,
-        ShippingZone, Weight,
+        ShippingZone, ShippingZoneArea, Weight,
     };
     pub use laravel::time::ToSpan;
     pub use laravel_currency::{Currency, Money};

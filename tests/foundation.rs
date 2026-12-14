@@ -5,7 +5,7 @@ mod common;
 use common::{cluster, cluster_with, error, gbp};
 use laravel::testing::prelude::*;
 use laravel_shipping_calculator::prelude::*;
-use laravel_shipping_calculator::{RateRule, ShippingZoneArea, WeightBand};
+use laravel_shipping_calculator::{RateRule, WeightBand};
 
 #[tokio::test]
 async fn models_read_back_what_they_wrote() {
@@ -83,18 +83,28 @@ async fn boot(env: &[(&str, &str)], provider: ShippingServiceProvider) -> larave
 
 #[tokio::test]
 async fn boot_refuses_a_driver_it_doesnt_know_or_one_without_its_key() {
+    let courier = || ShippingServiceProvider::new().extend("courier", async |_app| Ok(Pigeon));
     let pigeon = [("SHIPPING_DRIVER", "rates,pigeon")];
-    let refused = boot(&pigeon, ShippingServiceProvider::new())
-        .await
-        .unwrap_err();
+    let refused = boot(&pigeon, courier()).await.unwrap_err();
+    assert!(refused.is_unknown_driver());
     assert_eq!(
-        error(&refused),
-        Error::UnknownDriver {
-            name: "pigeon".to_owned()
-        }
+        error(&refused).to_string(),
+        "No shipping driver is named `pigeon`: use courier, fake, rates or shippo, or register it with ShippingServiceProvider::new().extend(\"pigeon\", ..)"
     );
-    let extended = ShippingServiceProvider::new().extend("pigeon", async |_app| Ok(Pigeon));
-    boot(&pigeon, extended).await.unwrap();
+    boot(&pigeon, courier().extend("pigeon", async |_app| Ok(Pigeon)))
+        .await
+        .unwrap();
+    for (setting, typo, meant) in [
+        ("SHIPPING_DRIVER", "shipo", "shippo"),
+        ("SHIPPING_FALLBACK", "rate", "rates"),
+        ("SHIPPING_DRIVER", "couriers", "courier"),
+    ] {
+        let refused = boot(&[(setting, typo)], courier()).await.unwrap_err();
+        assert_eq!(
+            error(&refused).to_string(),
+            format!("No shipping driver is named `{typo}`: did you mean `{meant}`?")
+        );
+    }
 
     let refused = boot(
         &[("SHIPPING_DRIVER", "shippo")],
@@ -119,9 +129,10 @@ async fn boot_refuses_a_driver_it_doesnt_know_or_one_without_its_key() {
 async fn production_has_no_fake_unless_its_the_apps() {
     let refusal = |setting: &str| Error::Config {
         setting: setting.to_owned(),
-        message: "names fake, which prices every order 5.00 or 15.00: production has no fake but \
-                  one the application extends"
-            .to_owned(),
+        message: format!(
+            "names fake, which prices every order 5.00 or 15.00: production has none but one the \
+             application extends, so take fake out of {setting}, or set APP_ENV=local to try it"
+        ),
     };
     let faked = [("APP_ENV", "production"), ("SHIPPING_DRIVER", "fake")];
     let refused = boot(&faked, ShippingServiceProvider::new())
@@ -144,10 +155,8 @@ async fn production_has_no_fake_unless_its_the_apps() {
             let shipment = Shipment::to(Address::new("GB"), gbp("42.00"));
             let refused = Shipping::driver("fake").quote(&shipment).await.unwrap_err();
             assert_eq!(
-                error(&refused),
-                Error::UnknownDriver {
-                    name: "fake".to_owned()
-                }
+                refused.to_string(),
+                "No shipping driver is named `fake`: use rates or shippo, or register it with ShippingServiceProvider::new().extend(\"fake\", ..)"
             );
         })
         .await;

@@ -5,7 +5,7 @@ mod common;
 
 use common::{cluster, error, gbp};
 use laravel_shipping_calculator::prelude::*;
-use laravel_shipping_calculator::{RateRule, ShippingZoneArea, WeightBand};
+use laravel_shipping_calculator::{RateRule, WeightBand};
 
 /// How many zones, areas and rates the database has.
 async fn counts() -> [u64; 3] {
@@ -221,12 +221,7 @@ async fn a_refused_zone_or_rate_writes_nothing() {
 async fn add_rate_writes_the_rate_in_its_zones_organization() {
     use laravel_organization::Organization;
 
-    let acme: Organization = serde_json::from_value(serde_json::json!({
-        "id": 42, "owner_id": 1, "name": "Acme", "slug": "acme", "personal": false,
-        "settings": {}, "deleted_at": null, "suspended_at": null,
-        "created_at": "2026-12-13T09:00:00Z", "updated_at": "2026-12-13T09:00:00Z",
-    }))
-    .unwrap();
+    let acme = common::organization(42, "Acme");
     let cluster = cluster(1).await;
     cluster
         .on(0, async || {

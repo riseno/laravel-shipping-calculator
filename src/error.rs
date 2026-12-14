@@ -30,10 +30,9 @@ use serde_json::{Value, json};
 #[non_exhaustive]
 pub enum Error {
     /// No provider answered, and no fallback did either: `provider` is the first that failed,
-    /// and `reason` says why, in the developer's words. It never carries a secret.
-    #[error(
-        "{provider} couldn't quote the shipment ({reason}), and no fallback answered: set SHIPPING_FALLBACK=rates so your own rates answer when a provider is down"
-    )]
+    /// and `reason` says why, in the developer's words, then, for a quote, what the fallback did.
+    /// It never carries a secret.
+    #[error("{provider} couldn't quote the shipment ({reason})")]
     #[status(503)]
     Unavailable {
         provider: String,
@@ -41,12 +40,15 @@ pub enum Error {
         reason: String,
     },
 
-    /// Every provider answered, and none had an option for the shipment to `country`.
-    #[error(
-        "No shipping option covers the shipment to {country}: add a zone that covers {country} with ShippingZone::named(..), or check what the providers in SHIPPING_DRIVER offer"
-    )]
+    /// Every provider answered, and none had an option for the shipment to `country`: `reason`
+    /// says why, or what to add, in the developer's words.
+    #[error("No shipping option covers the shipment to {country}: {reason}")]
     #[status(422)]
-    NoOptions { country: String },
+    NoOptions {
+        country: String,
+        #[serde(skip)]
+        reason: String,
+    },
 
     /// The chosen option `option` (its service) costs `now`, not the `was` the customer saw.
     #[error(
@@ -67,12 +69,15 @@ pub enum Error {
     #[status(409)]
     OptionGone { option: String },
 
-    /// No driver is registered as `name`.
-    #[error(
-        "No shipping driver is named `{name}`: use rates, shippo or fake, or register it with ShippingServiceProvider::new().extend(\"{name}\", ..)"
-    )]
+    /// No driver is registered as `name`: `advice` names the one it's closest to, else the
+    /// drivers there are, and how to register it.
+    #[error("No shipping driver is named `{name}`: {advice}")]
     #[status(500)]
-    UnknownDriver { name: String },
+    UnknownDriver {
+        name: String,
+        #[serde(skip)]
+        advice: String,
+    },
 
     /// The driver `driver` needs the setting `variable`, which isn't set.
     #[error(
@@ -90,7 +95,7 @@ pub enum Error {
     ///
     /// let error = Error::Invalid {
     ///     reason: "The country must be a two-letter code, such as GB.".into(),
-    ///     message: "Address::new(\"UK\") isn't a country code: give ISO 3166-1's, such as GB".into(),
+    ///     message: "Address::new(\"GBR\") isn't a country code: give ISO 3166-1's two letters, such as GB".into(),
     /// };
     /// assert_eq!(error.message(), "The country must be a two-letter code, such as GB.");
     /// ```
@@ -138,9 +143,9 @@ impl Error {
     /// ```
     /// use laravel_shipping_calculator::Error;
     ///
-    /// let none = Error::NoOptions { country: "NZ".into() };
-    /// assert_eq!(none.message(), "We don't ship to this address.");
-    /// assert!(none.to_string().contains("ShippingZone::named"));
+    /// let gone = Error::OptionGone { option: "Express".into() };
+    /// assert_eq!(gone.message(), "That shipping option is no longer available. Please choose another.");
+    /// assert!(gone.to_string().contains("Shipping::quote"));
     /// ```
     #[must_use]
     pub fn message(&self) -> String {
@@ -308,7 +313,7 @@ mod tests {
         assert_eq!(
             Error::invalid(
                 "The country must be a two-letter code, such as GB.",
-                "Address::new(\"UK\") isn't a country code: give ISO 3166-1's, such as GB"
+                "Address::new(\"GBR\") isn't a country code: give ISO 3166-1's two letters, such as GB"
             )
             .body(),
             json!({ "message": "The country must be a two-letter code, such as GB.", "error": "invalid" }),

@@ -1,25 +1,30 @@
 use laravel::db;
-use laravel::model::{Draft, Hooks, model};
+use laravel::model::model;
 use laravel::time::Timestamp;
 use laravel_currency::Money;
 use serde::{Deserialize, Serialize};
 
-use crate::integrations::organization::current_organization;
 use crate::{OptionalMoney, Weight};
 
 /// What a zone charges for one way to ship: a rule for the price, optionally free over an
 /// amount, plus handling. Make one with [`ShippingRate::flat`], [`ShippingRate::by_weight`] or
-/// [`ShippingRate::by_price`].
+/// [`ShippingRate::by_price`]. Change one with `update()`, whose [`ShippingRateUpdate`] has a
+/// setter per field.
 ///
 /// ```no_run
 /// use laravel_shipping_calculator::prelude::*;
 ///
 /// # async fn example(zone: ShippingZone) -> laravel::Result<()> {
-/// for rate in zone.rates().get().await? {
+/// for mut rate in zone.rates().get().await? {
 ///     println!("{}: {:?}, free over {:?}", rate.name, rate.rule, rate.free_over.money());
+///     rate.update().handling(Some(Money::of("1.50", "GBP")?)).await?;
 /// }
 /// # Ok(()) }
 /// ```
+#[cfg_attr(
+    feature = "organization",
+    laravel_organization::belongs_to_organization
+)]
 #[model(table = "shipping_rates", hooks)]
 #[non_exhaustive]
 pub struct ShippingRate {
@@ -44,16 +49,6 @@ pub struct ShippingRate {
     pub days: Option<i64>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
-}
-
-/// A new rate belongs to the current organization, unless the create names one.
-impl Hooks for ShippingRate {
-    async fn creating(draft: &mut Draft<Self>) -> laravel::Result<()> {
-        if draft.get(Self::organization_id).is_none() {
-            draft.set(Self::organization_id, current_organization());
-        }
-        Ok(())
-    }
 }
 
 /// How a rate's price is worked out: one price, or the first band, by limit, that takes the

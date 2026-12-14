@@ -1,8 +1,7 @@
-use laravel::model::{Draft, HasMany, Hooks, model};
+use laravel::model::{HasMany, model};
 use laravel::time::Timestamp;
 
 use crate::ShippingRate;
-use crate::integrations::organization::current_organization;
 
 /// A zone of the merchant's own rates: where they apply, as areas, and what each charges, as
 /// rates. Make one with [`ShippingZone::named`]. With the `organization` feature, it belongs to
@@ -17,6 +16,15 @@ use crate::integrations::organization::current_organization;
 /// }
 /// # Ok(()) }
 /// ```
+///
+/// With the `organization` feature, inside an organization, laravel-organization refuses a read
+/// without its scope, as `query()`, `find` and `zone.rates()` are, with `UnscopedQuery`: read the
+/// organization's zones with `ShippingZone::scoped()`, and a zone's rates with
+/// `zone.rates().filter(ShippingRate::tenant_scope())`.
+#[cfg_attr(
+    feature = "organization",
+    laravel_organization::belongs_to_organization
+)]
 #[model(table = "shipping_zones", hooks)]
 #[non_exhaustive]
 pub struct ShippingZone {
@@ -49,6 +57,10 @@ pub struct ShippingZone {
 /// }
 /// # Ok(()) }
 /// ```
+#[cfg_attr(
+    feature = "organization",
+    laravel_organization::belongs_to_organization
+)]
 #[model(table = "shipping_zone_areas", hooks)]
 #[non_exhaustive]
 pub struct ShippingZoneArea {
@@ -63,23 +75,4 @@ pub struct ShippingZoneArea {
     pub region: String,
     /// A postcode pattern, such as `SW*` or `E16AN`, or `""` for any.
     pub postcode: String,
-}
-
-/// A new zone or area belongs to the current organization, unless the create names one.
-impl Hooks for ShippingZone {
-    async fn creating(draft: &mut Draft<Self>) -> laravel::Result<()> {
-        if draft.get(Self::organization_id).is_none() {
-            draft.set(Self::organization_id, current_organization());
-        }
-        Ok(())
-    }
-}
-
-impl Hooks for ShippingZoneArea {
-    async fn creating(draft: &mut Draft<Self>) -> laravel::Result<()> {
-        if draft.get(Self::organization_id).is_none() {
-            draft.set(Self::organization_id, current_organization());
-        }
-        Ok(())
-    }
 }

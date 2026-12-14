@@ -126,6 +126,9 @@ ShippingZone::named("Rest of the world").everywhere()
   the shipment: a weight band reads `shipment.weight()` (the parcels', else the lines'), a price
   band the subtotal. Above the last band the rate doesn't apply, so a merchant who ships anything
   adds a last band with a big limit.
+- **A zone with no rate in the subtotal's currency** still wins, and offers nothing, though a wider
+  zone has one: `NoOptions`, whose `Display` names the zone and its currencies. `.create()` can't
+  refuse it, as it doesn't know the carts' currencies.
 - **Its price** is the flat price or the band's, plus `.handling(..)`; `.free_over(..)`, when the
   subtotal reaches it, makes it 0.
 - `.create()` checks before anything is written (`Invalid`, naming the call): a name of 1 to 255
@@ -176,7 +179,9 @@ match Shipping::quote(&shipment).await {
 
 - **Combining**: every driver in `SHIPPING_DRIVER` is asked at once, each within
   `SHIPPING_TIMEOUT`, and their options make one list. A driver that fails or is too slow is in
-  `quotes.failures`, with why, and logged at `warn`; the others' options still count.
+  `quotes.failures`, with why, and logged at `warn`, naming it; the others' options still count.
+  `Json(quotes)` leaves `failures` out, as a reason can echo the address: give a client the names
+  with `quotes.failures.iter().map(|failure| &failure.provider)`.
 - **Falling back**: when no driver offered an option and one failed, the `SHIPPING_FALLBACK`
   driver answers (`rates` unless you say), and `quotes.fallback` is `true`. If it fails too, or
   has nothing to offer, the error is `Unavailable`, naming the first driver that failed. Every
@@ -188,7 +193,9 @@ match Shipping::quote(&shipment).await {
   `SHIPPING_ROUND_TO`; then they're kept in the cache for `SHIPPING_CACHE_MINUTES`.
 - **Free shipping** (`.free_shipping(true)`) makes every option 0, your rates and live ones.
 - A shipment no quote can take is `Invalid` before any driver is asked: a country that isn't two
-  letters, a line in another currency than the subtotal's, a quantity out of range.
+  upper-case letters, a line in another currency than the subtotal's, a quantity out of range.
+- A country is ISO 3166-1 alpha-2: the United Kingdom is `GB`. `UK` isn't a code, but it's two
+  letters, so it passes and finds no zone: `NoOptions`, whose `Display` says to use `GB`.
 - `Shipment` and `ShippingOption` are `Serialize` and `Deserialize`, so a cart can keep them in a
   session. Weights and sizes stay in the units given, exact: `Weight::kg("1.2")?`, never floats.
 - Build the shipment on the server, from the cart: its subtotal and free shipping set the prices,
@@ -200,21 +207,30 @@ match Shipping::quote(&shipment).await {
 
 ```rust,no_run
 # use laravel_shipping_calculator::prelude::*;
-# async fn example(shipment: Shipment, chosen: ShippingOption) -> laravel::Result<()> {
-// `chosen` came back from the browser with the order
-match Shipping::confirm(&shipment, &chosen).await {
-    Ok(option) => { /* record `option` on the order */ }
-    Err(error) if error.is_price_changed() => { /* show the new price, and ask again */ }
-    Err(error) if error.is_option_gone() => { /* quote again, and let them choose */ }
-    Err(error) => return Err(error),
+# fn cart_subtotal() -> laravel::Result<Money> { todo!() }
+use laravel::prelude::{Json, Valid};
+
+#[laravel::input]
+#[validate(anyone)]
+struct Checkout {
+    address: Address,                // as the customer typed it
+    chosen: ShippingOption,          // as the quote gave it, back from the browser
 }
-# Ok(()) }
+
+async fn checkout(Valid(input): Valid<Checkout>) -> laravel::Result<Json<ShippingOption>> {
+    let shipment = Shipment::to(input.address, cart_subtotal()?);   // the subtotal from the cart
+    let option = Shipping::confirm(&shipment, &input.chosen).await?;   // 409: PriceChanged, OptionGone
+    // record `option` on the order
+    Ok(Json(option))
+}
 ```
 
+- `Address` and `ShippingOption` can be fields of a `#[laravel::input]` struct, as here.
 - It asks `chosen.provider` again, alone (the cache answers when it can), finds `chosen.id`, and
   compares the price. The same price returns the fresh option for the order to record.
 - `PriceChanged { option, was, now }` and `OptionGone { option }` answer 409, with a message the
   customer can read: "The price of Express changed from £4.99 to £5.49. Please check and confirm."
+  `error.is_price_changed()` and `error.is_option_gone()` tell them apart, to handle one yourself.
 - There's no fallback in a confirm, so a price the customer didn't see is never charged. A
   provider that isn't one `SHIPPING_DRIVER` names is `OptionGone`, and so is `SHIPPING_FALLBACK`'s
   once the drivers have options again: the option came from the browser, and only a driver the
@@ -282,7 +298,7 @@ Application::configure().with_providers(|providers| {
   times the driver out. An option under 0 or in another currency fails the driver; a service
   offered twice is offered once, at the cheaper price.
 - An error is the driver failing: say why in words that name the provider and never a secret.
-  `Ok(vec![])` is having nothing to offer.
+  `Ok(vec![])`, or `Err(Error::NoOptions { .. })`, is having nothing to offer.
 - The factory runs once per quote. A name of a built-in driver replaces it.
 
 ## Test your app
@@ -311,6 +327,20 @@ assert!(quotes.fallback);
 - Your own `rates` aren't faked: make zones with the builder, in the test's database.
 - `shipping.quoted()` is every shipment quoted or confirmed since the fake, as the drivers got it,
   and `assert_nothing_quoted()` checks there's none. The assertions panic listing what was.
+- The `shippo` driver sends through `laravel::http::client`, so `client::fake()` tests it, and its
+  failures, with no key that works:
+
+  ```rust,no_run
+  # use laravel_shipping_calculator::prelude::*;
+  # async fn example(shipment: Shipment) -> laravel::Result<()> {
+  // with any SHIPPO_API_KEY: the fake answers before Shippo would
+  let http = laravel::http::client::fake().with("api.goshippo.com/*", 401);
+  let refused = Shipping::driver("shippo").quote(&shipment).await.unwrap_err();
+  assert!(refused.is_unavailable());                    // "Shippo answered 401: check SHIPPO_API_KEY"
+  # Ok(()) }
+  ```
+
+  A body Shippo would answer with is in [the reference](docs/api.md#testing-your-app).
 - `SHIPPING_DRIVER=fake` answers those two options without the fake, for local work without a key.
   Production, `APP_ENV=production` or no `APP_ENV`, has no `fake` driver, unless you extend one
   by that name.
@@ -318,18 +348,35 @@ assert!(quotes.fallback);
 ## Organizations
 
 With the `organization` feature, each laravel-organization organization has zones and rates of its
-own.
+own. The app sets laravel-organization up as its README says:
+
+```toml
+laravel-organization = "0.2"
+```
+
+```rust,ignore
+// src/app.rs
+providers.add(OrganizationServiceProvider::<User>::new());
+providers.add(ShippingServiceProvider::new());
+// src/models/user.rs
+impl HasOrganizations for User {}
+// src/routes.rs: IdentifyOrganization makes the request's organization current
+route.middleware((Authenticate, IdentifyOrganization)).group(|route| { /* the shop's admin */ });
+```
 
 ```rust,no_run
 # #[cfg(feature = "organization")]
 # mod example {
 # use laravel_shipping_calculator::prelude::*;
-use laravel_organization::Organization;
+use laravel_organization::{BelongsToTenant, Organization};   // BelongsToTenant has scoped()
 
 # async fn example(shop: Organization, shipment: Shipment) -> laravel::Result<()> {
-// In a request IdentifyOrganization resolved: the current organization's zone
+// In a request IdentifyOrganization resolved: the current organization's zones
 ShippingZone::named("UK").countries(["GB"])
     .rate(ShippingRate::flat("Standard", Money::of("4.99", "GBP")?)).await?;
+for zone in ShippingZone::scoped().get().await? {
+    let rates = zone.rates().filter(ShippingRate::tenant_scope()).get().await?;
+}
 
 // A guest in the shop's storefront, with no organization current
 let quotes = shop.execute(|| Shipping::quote(&shipment)).await?;
@@ -344,8 +391,12 @@ let quotes = shop.execute(|| Shipping::quote(&shipment)).await?;
   code, which serve every organization: a rate or area made with `create()` in another
   organization's zone is never offered to it. Check a zone id from a request with
   `Scoped<ShippingZone>`. Live quotes are cached by organization, so two shops never share one.
-- `ShippingZone::scoped()`, `Scoped<ShippingZone>` and `ShippingZone::without_organization_scope()`
-  are laravel-organization's.
+- The three models are laravel-organization's scoped models. Inside an organization, a read or a
+  write without its scope is refused: `ShippingZone::query()`, `find` and `zone.rates()` with
+  `UnscopedQuery`, and a change to another organization's zone, area or rate with
+  `CrossTenantWrite`. Read with `ShippingZone::scoped()`, a relation with
+  `.filter(ShippingRate::tenant_scope())`, and across organizations, on purpose, with
+  `ShippingZone::without_organization_scope()` or `without_organization_scope(async { .. })`.
 
 ## What the package decided
 
@@ -396,8 +447,9 @@ assert_eq!(one?.options, two?.options);                   // the same options, u
 
 - A live driver's answer is kept under `shipping:quotes:{driver}:{currency}:{fingerprint}`. The
   first server to miss it takes the cache lock `{key}:lock` and asks the driver; the others wait
-  for its answer, for up to `SHIPPING_TIMEOUT`, then count the driver as failed. A failure is
-  never kept, and a cache that fails only costs the driver a call.
+  for its answer, for up to `SHIPPING_TIMEOUT`, then count the driver as failed and log it at
+  `debug`, as the server that asked logs the `warn`. A failure is never kept, and a cache that
+  fails only costs the driver a call.
 - Ids don't depend on the server or the price, so an option quoted on one server confirms on
   another.
 - With the default `memory` store each server has its own cache, and asks once per window itself.

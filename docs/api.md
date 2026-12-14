@@ -21,11 +21,12 @@ of its own.
 
 `use laravel_shipping_calculator::prelude::*;` brings `Address`, `Dimensions`, `Error`, `Line`,
 `Parcel`, `Quotes`, `RateProvider`, `Shipment`, `Shipping`, `ShippingConfig`, `ShippingError`,
-`ShippingOption`, `ShippingRate`, `ShippingServiceProvider`, `ShippingZone` and `Weight`, plus
-laravel-currency's `Money` and `Currency`, and `ToSpan` for `5.seconds()`. Everything else is at
-the crate's root: `RateRule`, `WeightBand`, `PriceBand`, `PendingZone`, `PendingRate`,
-`ShippingZoneArea`, `OptionalMoney`, `BandLimit`, `Driver`, `Failure`, `FakeShipping`,
-`IntoDecimal`, `MassUnit` and `LengthUnit`.
+`ShippingOption`, `ShippingRate`, `ShippingServiceProvider`, `ShippingZone`, `ShippingZoneArea`
+and `Weight`, plus laravel-currency's `Money` and `Currency`, and `ToSpan` for `5.seconds()`.
+Everything else is at the crate's root: `RateRule`, `WeightBand`, `PriceBand`, `PendingZone`,
+`PendingRate`, `ShippingZoneUpdate`, `ShippingZoneAreaUpdate`, `ShippingRateUpdate`,
+`OptionalMoney`, `BandLimit`, `Driver`, `Failure`, `FakeShipping`, `IntoDecimal`, `MassUnit` and
+`LengthUnit`.
 
 ## Setup
 
@@ -60,7 +61,7 @@ Every field of `ShippingConfig` can be set in code, after the variables are read
 prints the key as `[redacted]`.
 
 ```rust
-use laravel::foundation::Application;
+use laravel::Application;
 use laravel_shipping_calculator::prelude::*;
 
 Application::configure().with_config(|config, _env| {
@@ -85,7 +86,7 @@ Application::configure().with_config(|config, _env| {
 | `.line(Line)` | Adds an order line |
 | `.free_shipping(bool)` | Makes every option 0 |
 | `.weight()` | The parcels' weight, else the lines' weight times quantity, else `None` |
-| `Address::new(country)` | An address in `country`, ISO 3166-1's two letters, upper-cased |
+| `Address::new(country)` | An address in `country`, ISO 3166-1 alpha-2, upper-cased: `GB`, not `UK` |
 | `.name` `.company` `.line1` `.line2` `.city` `.region` `.postcode` `.phone` `.email` | Its fields, each `(impl Into<String>)` |
 | `Parcel::new(Weight)` | A parcel of that weight |
 | `.dimensions(Dimensions)` | Its size; Shippo needs it |
@@ -97,8 +98,10 @@ Application::configure().with_config(|config, _env| {
 Weights and sizes keep the unit given, and compare by grams. A weight under 0, or a size of 0 or
 less, is `Invalid`. Before any driver is asked a shipment is `Invalid` for a country that isn't
 two upper-case letters (the destination's or the origin's), a subtotal under 0, a line in another
-currency than the subtotal's, or a quantity outside 1 to 1,000,000,000. `Shipment`, `Address`,
-`Parcel`, `Line`, `Weight` and `Dimensions` are `Serialize` and `Deserialize`.
+currency than the subtotal's, or a quantity outside 1 to 1,000,000,000. `UK` is two letters, so
+it passes, finds no zone and is `NoOptions`, saying to use `GB`. `Shipment`, `Address`, `Parcel`,
+`Line`, `Weight` and `Dimensions` are `Serialize` and `Deserialize`, and `Address` and
+`ShippingOption` can be fields of a `#[laravel::input]` struct.
 
 ## Your own rates
 
@@ -130,16 +133,32 @@ first zone in code. Postcodes match without case or spaces.
 
 **Which rates.** Every rate of that zone in the subtotal's currency whose band, if it has bands,
 takes the shipment. Above the last band a rate doesn't apply. The price is the flat price or the
-band's, plus handling, then 0 when the subtotal reaches `free_over`.
+band's, plus handling, then 0 when the subtotal reaches `free_over`. A zone with rates in other
+currencies alone still wins, and offers nothing: `NoOptions`, naming the zone and its currencies.
 
 **What `.create()` refuses**, as `Invalid`, naming the call: a name, once trimmed, of no
 characters or over 255; no area; a country that isn't two letters; a blank region or postcode; a
 `*` before a pattern's end; a band of the other kind, such as a `Weight` for `by_price`; a rate
 by weight or price with no bands; prices in more than one currency; a price under 0; limits that
-don't ascend. Boot checks the zones in code the same way.
+don't ascend. Boot checks the zones in code the same way. It can't refuse a zone whose rates
+aren't in the carts' currency, as it doesn't know the carts.
 
-The models are Laravel Rust models, with `update()` and `delete()`; deleting a zone deletes its
-areas and rates.
+The models are Laravel Rust models, with `update()`, whose `ShippingZoneUpdate`,
+`ShippingZoneAreaUpdate` and `ShippingRateUpdate` have a setter per field, and `delete()`;
+deleting a zone deletes its areas and rates.
+
+```rust,no_run
+# use laravel_shipping_calculator::prelude::*;
+# async fn example(mut rate: ShippingRate) -> laravel::Result<()> {
+rate.update().handling(Some(Money::of("1.50", "GBP")?)).days(Some(2)).await?;
+# Ok(()) }
+```
+
+With the `organization` feature, inside an organization, a read or a write without its scope is
+refused: `ShippingZone::query()`, `find` and `zone.rates()` with `UnscopedQuery`, and a change to
+another organization's zone, area or rate with `CrossTenantWrite`. Read with
+`ShippingZone::scoped()`, a relation with `.filter(ShippingRate::tenant_scope())`, and across
+organizations with `without_organization_scope(async { .. })`.
 
 | Model | Fields |
 | --- | --- |
@@ -162,7 +181,7 @@ areas and rates.
 | `Quotes` | |
 | --- | --- |
 | `options` | Every option, by price, then known days before unknown, then days, then provider, carrier and service |
-| `failures` | The drivers that failed, as `Failure { provider, reason }` |
+| `failures` | The drivers that failed, as `Failure { provider, reason }`; not serialized, as a reason can echo the address |
 | `fallback` | Whether the fallback answered |
 | `.cheapest()`, `.fastest()`, `.find(&id)` | `Option<&ShippingOption>` |
 
@@ -180,7 +199,7 @@ areas and rates.
 A quote asks each driver within `SHIPPING_TIMEOUT`. Live drivers' options, everything but
 `rates`, get `SHIPPING_MARKUP_PERCENT`, then `SHIPPING_MARKUP_AMOUNT`, each rounded up, then are
 rounded up to a multiple of `SHIPPING_ROUND_TO`. Free shipping then makes every option 0. A
-driver that fails is logged at `warn` and kept in `failures`. When none offered an option and one
+driver that fails is logged at `warn`, naming it, and kept in `failures`. When none offered an option and one
 failed, the fallback answers; when it fails too, or has nothing, the quote is `Unavailable`.
 Every driver answering with nothing is `NoOptions`.
 
@@ -213,8 +232,8 @@ impl RateProvider for Pigeon {
 }
 ```
 
-A driver returns its options in the subtotal's currency; `Ok(vec![])` is having nothing to offer,
-and an error is the driver failing. Its reason is logged and kept in `Failure`, so it names the
+A driver returns its options in the subtotal's currency; `Ok(vec![])`, or `Err(Error::NoOptions
+{ .. })` with its reason, is having nothing to offer, and any other error is the driver failing. Its reason is logged and kept in `Failure`, so it names the
 provider and never a secret. An option under 0 or in another currency fails the driver too, and a
 service offered twice is offered once, at the cheaper price. The factory runs once per quote.
 
@@ -240,6 +259,27 @@ The key is never in a message, a log line or `Debug`.
 A faked driver that wasn't told answers as the `fake` driver does. Markup still applies; nothing is
 cached.
 
+The `shippo` driver sends through `laravel::http::client`, so `client::fake()` tests the driver
+itself, with any `SHIPPO_API_KEY`. A body Shippo answers with, in the subtotal's currency:
+
+```rust,no_run
+# use laravel_shipping_calculator::prelude::*;
+# async fn example(shipment: Shipment) -> laravel::Result<()> {
+let http = laravel::http::client::fake().with(
+    "api.goshippo.com/*",
+    serde_json::json!({ "rates": [{
+        "provider": "USPS",
+        "servicelevel": { "name": "Ground Advantage", "token": "usps_ground_advantage" },
+        "estimated_days": 5,
+        "amount": "7.50",
+        "currency": "USD",
+    }] }),
+);
+let quotes = Shipping::driver("shippo").quote(&shipment).await?;
+assert_eq!(quotes.options[0].code.as_deref(), Some("usps_ground_advantage"));
+# Ok(()) }
+```
+
 ## Errors
 
 The async calls return a `laravel::Error` that carries the package's `Error`.
@@ -251,10 +291,10 @@ name a client gets.
 | Variant | Status | `code` | Customer's `message()` | When |
 | --- | --- | --- | --- | --- |
 | `Unavailable { provider, reason }` | 503 | `unavailable` | Shipping can't be worked out right now. Please try again in a few minutes. | No driver answered, nor the fallback |
-| `NoOptions { country }` | 422 | `no_options` | We don't ship to this address. | Every driver answered, with nothing |
+| `NoOptions { country, reason }` | 422 | `no_options` | We don't ship to this address. | Every driver answered, with nothing |
 | `PriceChanged { option, was, now }` | 409 | `price_changed` | The price of Express changed from £4.99 to £5.49. Please check and confirm. | A confirm found another price |
 | `OptionGone { option }` | 409 | `option_gone` | That shipping option is no longer available. Please choose another. | A confirm didn't find the option |
-| `UnknownDriver { name }` | 500 | `unknown_driver` | Shipping isn't set up yet. | No driver is registered by the name |
+| `UnknownDriver { name, advice }` | 500 | `unknown_driver` | Shipping isn't set up yet. | No driver is registered by the name |
 | `NotConfigured { driver, variable }` | 500 | `not_configured` | Shipping isn't set up yet. | A driver lacks a setting, such as `SHIPPO_API_KEY` |
 | `Invalid { reason, message }` | 422 | `invalid` | `reason`, such as "The country must be a two-letter code, such as GB." | A shipment, zone or rate the call can't take |
 | `Config { setting, message }` | 500 | `config` | Shipping isn't set up yet. | A setting out of range, or no provider |
@@ -274,8 +314,8 @@ message is logged at `debug`. A 5xx gets the framework's own answer, as it's the
 }
 ```
 
-`Unavailable`'s `reason` and `Invalid`'s developer's `message` are left out of the body, as they
-may echo the customer's address.
+`Unavailable`'s and `NoOptions`' `reason`, `UnknownDriver`'s `advice` and `Invalid`'s developer's
+`message` are left out of the body, as they may echo the customer's address or the app's setup.
 
 ## The cache
 
@@ -286,7 +326,8 @@ the subtotal or free shipping, so markup and free shipping apply after the cache
 which read the subtotal, aren't cached.
 
 The first server to miss takes the lock `{key}:lock` and asks the driver; the others wait for its
-answer, up to `SHIPPING_TIMEOUT`, then count the driver as failed. A failure is never kept, and a
+answer, up to `SHIPPING_TIMEOUT`, then count the driver as failed and log it at `debug`, as the
+server that asked logs the `warn`. A failure is never kept, and a
 cache that fails is logged at `warn` and costs a call to the driver. With `CACHE_STORE=database`
 or `redis` the servers share it; with `memory`, each has its own.
 

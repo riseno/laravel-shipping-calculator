@@ -109,9 +109,7 @@ impl ServiceProvider for ShippingServiceProvider {
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
         let drivers = app.resolve::<Drivers>().await?;
-        app.config()
-            .section::<ShippingConfig>()
-            .check(|name| drivers.contains(name))?;
+        app.config().section::<ShippingConfig>().check(&drivers)?;
         Ok(())
     }
 }

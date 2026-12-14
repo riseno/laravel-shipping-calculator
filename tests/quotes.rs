@@ -7,7 +7,9 @@ mod common;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::{Logs, cluster_with, error, gbp};
+#[cfg(feature = "organization")]
+use common::organization;
+use common::{Logs, cluster, cluster_of, cluster_with, error, gbp};
 use laravel::testing::prelude::*;
 use laravel_shipping_calculator::prelude::*;
 
@@ -198,17 +200,28 @@ async fn the_fallback_answers_when_every_driver_fails() {
 }
 
 #[tokio::test]
-async fn unavailable_names_the_first_driver_when_the_fallback_cant_answer() {
+async fn unavailable_names_the_first_driver_and_what_the_fallback_did() {
     let (courier, post) = (failing("courier"), failing("post"));
-    let unavailable = Error::Unavailable {
-        provider: "courier".into(),
-        reason: "courier answered 503".into(),
-    };
-    for (fallback, rates) in [
-        ("rates", failing("rates")),
-        ("rates", answering(&[])),
-        ("none", answering(&[("Standard", "4.99")])),
+    let none = "SHIPPING_FALLBACK is none: set it to rates for your own rates to answer when a provider is down";
+    for (fallback, rates, then) in [
+        ("rates", failing("rates"), "rates, the fallback, failed too"),
+        (
+            "rates",
+            answering(&[]),
+            "rates, the fallback, had nothing for GB",
+        ),
+        // Asked with the drivers already.
+        (
+            "post",
+            answering(&[("Standard", "4.99")]),
+            "post, the fallback, failed too",
+        ),
+        ("none", answering(&[("Standard", "4.99")]), none),
     ] {
+        let unavailable = Error::Unavailable {
+            provider: "courier".into(),
+            reason: format!("courier answered 503; {then}"),
+        };
         let env = [
             ("SHIPPING_DRIVER", "courier,post"),
             ("SHIPPING_FALLBACK", fallback),
@@ -227,6 +240,7 @@ async fn unavailable_names_the_first_driver_when_the_fallback_cant_answer() {
 
 #[tokio::test]
 async fn a_driver_too_slow_counts_as_failed() {
+    let (logs, _capturing) = Logs::capture();
     let post = answering(&[("Letter", "3.00")]);
     let env = [
         ("SHIPPING_DRIVER", "slow,post"),
@@ -248,6 +262,18 @@ async fn a_driver_too_slow_counts_as_failed() {
             );
         })
         .await;
+    let warned: Vec<_> = logs
+        .text()
+        .lines()
+        .filter(|line| line.starts_with("level=WARN"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        warned,
+        [
+            "level=WARN message=slow couldn't quote the shipment (it didn't answer within 1s: raise SHIPPING_TIMEOUT if it's often this slow) provider=\"slow\" "
+        ]
+    );
 }
 
 #[tokio::test]
@@ -268,12 +294,62 @@ async fn no_options_when_every_driver_answers_with_none() {
             let refused = Shipping::quote(&shipment()).await.unwrap_err();
             assert!(refused.is_no_options());
             assert_eq!(
-                error(&refused),
-                Error::NoOptions {
-                    country: "GB".into()
-                }
+                refused.to_string(),
+                "No shipping option covers the shipment to GB: add a zone that covers GB with ShippingZone::named(..), or check what the providers in SHIPPING_DRIVER offer"
             );
             assert_eq!(rates.asked(), 0, "the fallback is for failures");
+
+            let to_uk = Shipment::to(Address::new("UK"), gbp("42.00"));
+            let refused = Shipping::quote(&to_uk).await.unwrap_err();
+            assert_eq!(
+                refused.to_string(),
+                "No shipping option covers the shipment to UK: the United Kingdom's ISO 3166-1 code is GB, not UK"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn no_options_names_the_zone_that_takes_it_when_its_rates_are_in_another_currency() {
+    let dublin = || {
+        ShippingZone::named("Dublin")
+            .postcodes("IE", ["D*"])
+            .rate(ShippingRate::flat(
+                "Courier",
+                Money::of("5.00", "EUR").unwrap(),
+            ))
+    };
+    let europe = || {
+        ShippingZone::named("Europe")
+            .countries(["IE", "FR"])
+            .rate(ShippingRate::flat("Post", gbp("9.99")))
+    };
+    let to_dublin = Shipment::to(Address::new("IE").postcode("D02 X285"), gbp("20.00"));
+    let because = "No shipping option covers the shipment to IE: Dublin's rates are in EUR, and the basket is in GBP, so add a GBP rate to Dublin";
+    let stored = cluster(1).await;
+    stored
+        .on(0, async || {
+            europe().await.unwrap();
+            dublin().await.unwrap();
+            let refused = Shipping::quote(&to_dublin).await.unwrap_err();
+            assert!(refused.is_no_options());
+            assert_eq!(refused.to_string(), because, "in the database");
+        })
+        .await;
+    let configured = cluster_of(1, |app| {
+        app.with_providers(|providers| {
+            providers.add(ShippingServiceProvider::new());
+        })
+        .with_config(move |config, _env| {
+            let zones = &mut config.section_mut::<ShippingConfig>().zones;
+            zones.extend([europe(), dublin()]);
+        })
+    })
+    .await;
+    configured
+        .on(0, async || {
+            let refused = Shipping::quote(&to_dublin).await.unwrap_err();
+            assert_eq!(refused.to_string(), because, "in the config");
         })
         .await;
 }
@@ -439,8 +515,56 @@ async fn confirm_returns_the_option_or_says_what_changed() {
                     reason: "Shippo answered 503".into(),
                 }
             );
+            assert_eq!(
+                refused.to_string(),
+                "fake couldn't quote the shipment (Shippo answered 503)",
+                "a confirm has no fallback to speak of"
+            );
         })
         .await;
+}
+
+/// What a checkout form sends back: the address, and the option the customer chose, as the quote
+/// gave it.
+#[laravel::input]
+#[validate(anyone)]
+struct Checkout {
+    to: Address,
+    chosen: ShippingOption,
+}
+
+async fn checkout(Valid(input): Valid<Checkout>) -> laravel::Result<Json<ShippingOption>> {
+    let shipment = Shipment::to(input.to, gbp("20.00"));
+    Ok(Json(Shipping::confirm(&shipment, &input.chosen).await?))
+}
+
+#[tokio::test]
+async fn a_request_takes_the_address_and_the_chosen_option_as_its_input() {
+    let cluster = cluster_of(1, |app| {
+        app.with_envs([("SHIPPING_DRIVER", "fake"), ("SHIPPING_FALLBACK", "none")])
+            .with_providers(|providers| {
+                providers.add(ShippingServiceProvider::new());
+            })
+            .with_routing(|routing, _| {
+                routing.routes(|router| {
+                    router.post("/checkout", checkout);
+                });
+            })
+    })
+    .await;
+    let to = Address::new("GB").postcode("EH1 1AA");
+    let shipment = Shipment::to(to.clone(), gbp("20.00"));
+    let quotes = cluster
+        .on(0, async || Shipping::quote(&shipment).await)
+        .await;
+    let chosen = &quotes.unwrap().options[0];
+
+    cluster.apps[0]
+        .post("/checkout")
+        .json(json!({ "to": to, "chosen": chosen }))
+        .await
+        .assert_ok()
+        .assert_json(chosen);
 }
 
 #[tokio::test]
@@ -478,11 +602,11 @@ async fn a_named_driver_answers_alone_with_no_fallback() {
                 .quote(&shipment())
                 .await
                 .unwrap_err();
-            assert_eq!(
-                error(&refused),
-                Error::UnknownDriver {
-                    name: "pigeon".into()
-                }
+            assert!(refused.is_unknown_driver());
+            assert!(
+                refused
+                    .to_string()
+                    .contains("use courier, fake, post, rates or shippo")
             );
         })
         .await;
@@ -709,16 +833,6 @@ async fn confirm_takes_the_fallbacks_option_only_while_the_drivers_have_none() {
 }
 
 #[cfg(feature = "organization")]
-fn organization(id: i64, name: &str) -> laravel_organization::Organization {
-    serde_json::from_value(serde_json::json!({
-        "id": id, "owner_id": 1, "name": name, "slug": name.to_lowercase(), "personal": false,
-        "settings": {}, "deleted_at": null, "suspended_at": null,
-        "created_at": "2026-12-13T09:00:00Z", "updated_at": "2026-12-13T09:00:00Z",
-    }))
-    .unwrap()
-}
-
-#[cfg(feature = "organization")]
 #[tokio::test]
 async fn another_organizations_option_is_gone_at_confirm() {
     use laravel_organization::Organization;
@@ -753,7 +867,7 @@ async fn another_organizations_option_is_gone_at_confirm() {
 #[cfg(feature = "organization")]
 #[tokio::test]
 async fn a_rate_or_area_made_in_another_organizations_zone_stays_its_own() {
-    use laravel_shipping_calculator::{RateRule, ShippingZoneArea};
+    use laravel_shipping_calculator::RateRule;
 
     let (acme, rival) = (organization(42, "Acme"), organization(7, "Rival"));
     let env = [("SHIPPING_DRIVER", "rates"), ("SHIPPING_FALLBACK", "none")];

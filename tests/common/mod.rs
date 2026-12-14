@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use laravel::db;
+use laravel::foundation::ApplicationBuilder;
 use laravel::testing::prelude::*;
 use laravel_shipping_calculator::prelude::*;
 use tracing::span;
@@ -144,18 +145,30 @@ pub async fn cluster_with(
     env: &[(&str, &str)],
     provider: ShippingServiceProvider,
 ) -> Cluster {
+    cluster_of(n, |app| {
+        let provider = provider.clone();
+        app.with_envs(env.iter().copied())
+            .with_providers(|providers| {
+                providers.add(provider);
+            })
+    })
+    .await
+}
+
+/// `n` instances on a new, migrated database, each as `configure` makes it.
+pub async fn cluster_of(
+    n: usize,
+    configure: impl Fn(ApplicationBuilder) -> ApplicationBuilder,
+) -> Cluster {
     let (url, database) = new_database();
     let apps: Vec<Application> = (0..n)
         .map(|_| {
-            let provider = provider.clone();
-            Application::configure()
-                .for_testing(env!("CARGO_MANIFEST_DIR"))
-                .with_envs([("DATABASE_URL", url.as_str()), ("DB_MAX_CONNECTIONS", "4")])
-                .with_envs(env.iter().copied())
-                .with_providers(|providers| {
-                    providers.add(provider);
-                })
-                .create()
+            configure(
+                Application::configure()
+                    .for_testing(env!("CARGO_MANIFEST_DIR"))
+                    .with_envs([("DATABASE_URL", url.as_str()), ("DB_MAX_CONNECTIONS", "4")]),
+            )
+            .create()
         })
         .collect();
     apps[0]
@@ -163,6 +176,17 @@ pub async fn cluster_with(
         .await
         .assert_successful();
     Cluster { apps, database }
+}
+
+/// An organization, as laravel-organization's `Organization::find` would read it.
+#[cfg(feature = "organization")]
+pub fn organization(id: i64, name: &str) -> laravel_organization::Organization {
+    serde_json::from_value(serde_json::json!({
+        "id": id, "owner_id": 1, "name": name, "slug": name.to_lowercase(), "personal": false,
+        "settings": {}, "deleted_at": null, "suspended_at": null,
+        "created_at": "2026-12-13T09:00:00Z", "updated_at": "2026-12-13T09:00:00Z",
+    }))
+    .unwrap()
 }
 
 pub fn gbp(amount: &str) -> Money {
@@ -176,8 +200,8 @@ pub fn error(error: &laravel::Error) -> Error {
         .unwrap_or_else(|| panic!("not the package's error: {error}"))
 }
 
-/// Every span's and event's fields, as `name=value` text, from [`Logs::capture`] until its guard
-/// drops.
+/// Every span's and event's fields, as `name=value` text after an event's level, from
+/// [`Logs::capture`] until its guard drops.
 #[derive(Clone, Default)]
 pub struct Logs(Arc<Mutex<String>>);
 
@@ -233,7 +257,10 @@ impl tracing::Subscriber for Logs {
     fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
 
     fn event(&self, event: &tracing::Event<'_>) {
-        self.push(|fields| event.record(fields));
+        self.push(|fields| {
+            let _ = write!(fields.0, "level={} ", event.metadata().level());
+            event.record(fields);
+        });
     }
 
     fn enter(&self, _: &span::Id) {}

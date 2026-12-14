@@ -1,5 +1,6 @@
 //! What the app asks a price for: where to, from where, what, and what it's worth.
 
+use laravel::validation::Validate;
 use laravel_currency::Money;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -225,7 +226,7 @@ impl Shipment {
 /// let home = Address::new("gb ").name("Ada Lovelace").line1("10 Downing St").city("London").postcode("SW1A 2AA");
 /// assert_eq!(home.country, "GB");
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Validate)]
 #[non_exhaustive]
 pub struct Address {
     /// ISO 3166-1's two letters, upper case, such as `GB`.

@@ -2,12 +2,13 @@
 //! of its rates charges. Zones are written here too, with [`PendingZone::create`].
 
 use std::cmp::{Ordering, Reverse};
+use std::collections::BTreeSet;
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 
 use laravel::container::Container;
 use laravel::db;
-use laravel_currency::Money;
+use laravel_currency::{Currency, Money};
 
 use crate::integrations::organization::current_organization;
 use crate::providers::RateProvider;
@@ -176,6 +177,18 @@ impl RateProvider for OwnRates {
                 .get()
                 .await
                 .map_err(unreadable)?;
+            if let Some(currencies) =
+                other_currencies(shipment, rates.iter().map(|rate| &rate.rule))
+            {
+                let zone = ShippingZone::query()
+                    .filter(ShippingZone::id.eq(zone_id))
+                    .filter(ShippingZone::organization_id.eq(organization))
+                    .first()
+                    .await
+                    .map_err(unreadable)?;
+                let name = zone.map_or_else(|| format!("zone {zone_id}"), |zone| zone.name);
+                return Err(in_other_currencies(shipment, &name, &currencies));
+            }
             rates
                 .iter()
                 .map(|rate| {
@@ -191,6 +204,11 @@ impl RateProvider for OwnRates {
                 })
                 .collect::<Vec<_>>()
         } else if let Some((_, zone)) = configured {
+            if let Some(currencies) =
+                other_currencies(shipment, zone.rates.iter().map(|rate| &rate.rule))
+            {
+                return Err(in_other_currencies(shipment, &zone.name, &currencies));
+            }
             zone.rates
                 .iter()
                 .map(|rate| {
@@ -217,6 +235,37 @@ fn unreadable(error: laravel::Error) -> Error {
     Error::Unavailable {
         provider: "rates".to_owned(),
         reason: format!("the shipping zones couldn't be read: {error}"),
+    }
+}
+
+/// The currencies of `rules` when they have some and none is the subtotal's: no rule of them
+/// can apply then, whatever the shipment.
+fn other_currencies<'a>(
+    shipment: &Shipment,
+    rules: impl IntoIterator<Item = &'a RateRule>,
+) -> Option<BTreeSet<Currency>> {
+    let currencies: BTreeSet<_> = rules
+        .into_iter()
+        .filter_map(|rule| match rule {
+            RateRule::Flat { price } => Some(price.currency),
+            RateRule::ByWeight { bands } => bands.first().map(|band| band.price.currency),
+            RateRule::ByPrice { bands } => bands.first().map(|band| band.price.currency),
+        })
+        .collect();
+    let basket = shipment.subtotal.currency;
+    (!currencies.is_empty() && !currencies.contains(&basket)).then_some(currencies)
+}
+
+/// No option, as the zone `zone` that takes `shipment` has its rates in `currencies` alone.
+fn in_other_currencies(shipment: &Shipment, zone: &str, currencies: &BTreeSet<Currency>) -> Error {
+    let basket = shipment.subtotal.currency;
+    let theirs: Vec<_> = currencies.iter().map(ToString::to_string).collect();
+    Error::NoOptions {
+        country: shipment.destination.country.clone(),
+        reason: format!(
+            "{zone}'s rates are in {}, and the basket is in {basket}, so add a {basket} rate to {zone}",
+            theirs.join(" and ")
+        ),
     }
 }
 
