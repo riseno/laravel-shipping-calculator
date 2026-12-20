@@ -375,7 +375,7 @@ or `redis` the servers share it; with `memory`, each has its own.
 
 ## Testing the crate
 
-Laravel Rust 0.3 builds with a database driver, so every command names one. On SQLite:
+Laravel Rust 0.4 builds with a database driver, so every command names one. On SQLite:
 
 ```sh
 cargo test --all-features --features laravel/database-sqlite

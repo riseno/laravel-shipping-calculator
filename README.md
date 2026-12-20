@@ -8,7 +8,7 @@ a carrier is down.
 ## At a glance
 
 ```toml
-laravel-shipping-calculator = "0.1"   # features: organization
+laravel-shipping-calculator = "0.2"   # features: organization
 ```
 
 ```rust,no_run
@@ -58,12 +58,14 @@ Every type, method, error, setting and table is in the [reference](docs/api.md).
 
 ```toml
 [dependencies]
-laravel-shipping-calculator = "0.1"
-# laravel-shipping-calculator = { version = "0.1", features = ["organization"] }
+laravel-shipping-calculator = "0.2"
+# laravel-shipping-calculator = { version = "0.2", features = ["organization"] }
 ```
 
+This release is for Laravel Rust 0.4; laravel-shipping-calculator 0.1 is for Laravel Rust 0.3.
+
 `Money` and `Currency` come with the prelude;
-an app that names laravel-currency itself gives it the version this package uses, `"0.1"`, so
+an app that names laravel-currency itself gives it the version this package uses, `"0.2"`, so
 there's one `Money`.
 
 ```rust,no_run
@@ -81,7 +83,7 @@ SHIPPO_API_KEY=...
 ```
 
 Then `laravel migrate`: the package keeps three tables,
-`shipping_zones`, `shipping_zone_areas` and `shipping_rates`. It needs Laravel Rust 0.3 with a
+`shipping_zones`, `shipping_zone_areas` and `shipping_rates`. It needs Laravel Rust 0.4 with a
 database (SQLite, PostgreSQL or MySQL). Live quotes are kept in the framework's cache, so servers
 share them with `CACHE_STORE=database` or `redis`.
 
@@ -352,7 +354,7 @@ With the `organization` feature, each laravel-organization organization has zone
 own. The app sets laravel-organization up as its README says:
 
 ```toml
-laravel-organization = "0.2"
+laravel-organization = "0.3"
 ```
 
 ```rust,ignore

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0
+
+2026-12-20
+
+Laravel Rust 0.4.0 support. 0.1 is for Laravel Rust 0.3.
+
+- Builds on `laravel-rust =0.4.0`, `laravel-currency` 0.2 and, with the `organization` feature,
+  `laravel-organization` 0.3.
+- Forced changes: none. No code changed; the public API is the same as 0.1.
+- `Registrar::builder` (new in Laravel Rust 0.4) isn't used: `ShippingServiceProvider::extend`
+  stays, as the drivers depend on whether the app is in production.
+- The package has no remember-me login, `RequestGuard` or `insert_or_ignore` call.
+
 ## 0.1.0
 
 2026-12-14
