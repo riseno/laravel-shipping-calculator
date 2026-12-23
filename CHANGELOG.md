@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.0
+
+Released on 2026-12-23.
+
+Laravel Rust 0.5.0 support. 0.2 is for Laravel Rust 0.4.
+
+- Builds on `laravel-rust =0.5.0`, `laravel-currency` 0.3 and, with the `organization` feature,
+  `laravel-organization` 0.5. Forced changes: none; the public API is the same as 0.2.0.
+- Laravel Rust 0.5 runs a write outside a transaction again after a dropped connection.
+  `ShippingZone::add_rate` is the one such write, and a rate has no unique index (two rates may
+  share a name), so a repeat after a connection that dropped past the commit adds the rate twice:
+  look for the rate in `shipping_rates` before calling it again after a connection error. `ShippingZone::create`
+  writes the zone, its areas and its rates in one transaction, so it is unaffected.
+
 ## 0.2.0
 
 2026-12-20

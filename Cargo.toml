@@ -1,6 +1,6 @@
 [package]
 name = "laravel-shipping-calculator"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Shipping costs for Laravel Rust: your own rates by zone, weight or price, and live carrier quotes from Shippo or your own provider, combined, cached, and falling back to your rates when a carrier is down."
@@ -22,9 +22,9 @@ default = []
 organization = ["dep:laravel-organization"]
 
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database"] }
-laravel-currency = "0.2"
-laravel-organization = { version = "0.3", optional = true }
+laravel = { package = "laravel-rust", version = "=0.5.0", default-features = false, features = ["database"] }
+laravel-currency = "0.3"
+laravel-organization = { version = "0.5", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -32,5 +32,5 @@ thiserror = "2"
 tracing = "0.1"
 
 [dev-dependencies]
-laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-sqlite"] }
+laravel = { package = "laravel-rust", version = "=0.5.0", default-features = false, features = ["database-sqlite"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
