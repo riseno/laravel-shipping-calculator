@@ -8,7 +8,7 @@ a carrier is down.
 ## At a glance
 
 ```toml
-laravel-shipping-calculator = "0.3"   # features: organization
+laravel-shipping-calculator = "0.4"   # features: organization
 ```
 
 ```rust,no_run
@@ -58,11 +58,11 @@ Every type, method, error, setting and table is in the [reference](docs/api.md).
 
 ```toml
 [dependencies]
-laravel-shipping-calculator = "0.3"
-# laravel-shipping-calculator = { version = "0.3", features = ["organization"] }
+laravel-shipping-calculator = "0.4"
+# laravel-shipping-calculator = { version = "0.4", features = ["organization"] }
 ```
 
-This release is for Laravel Rust 0.5; laravel-shipping-calculator 0.2 is for Laravel Rust 0.4 and 0.1 for Laravel Rust 0.3.
+This release is for Laravel Rust 0.7; laravel-shipping-calculator 0.3 is for Laravel Rust 0.5, 0.2 for Laravel Rust 0.4 and 0.1 for Laravel Rust 0.3.
 
 `Money` and `Currency` come with the prelude;
 an app that names laravel-currency itself gives it the version this package uses, `"0.3"`, so
@@ -354,7 +354,7 @@ With the `organization` feature, each laravel-organization organization has zone
 own. The app sets laravel-organization up as its README says:
 
 ```toml
-laravel-organization = "0.5"
+laravel-organization = "0.6"
 ```
 
 ```rust,ignore
